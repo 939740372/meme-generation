@@ -1,0 +1,71 @@
+/* v-tooltip 单例节点样式（由 tooltip.ts 引入；节点在 Vue 之外创建，故为全局样式）。 */
+
+.ui-tooltip {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: var(--z-tooltip);
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  max-width: 280px;
+  padding: 5px var(--space-2);
+  font-family: var(--font-sans);
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+  line-height: var(--lh-tight);
+  color: var(--text-1);
+  background: var(--surface-4);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-md), var(--highlight-top);
+  overflow-wrap: anywhere;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+  opacity: 0;
+  transform: translateY(2px);
+  transition:
+    opacity var(--dur-1) var(--ease-out),
+    transform var(--dur-1) var(--ease-out);
+}
+
+.ui-tooltip[data-side="bottom"] {
+  transform: translateY(-2px);
+}
+
+.ui-tooltip[data-side="left"] {
+  transform: translateX(2px);
+}
+
+.ui-tooltip[data-side="right"] {
+  transform: translateX(-2px);
+}
+
+.ui-tooltip[data-state="open"] {
+  opacity: 1;
+  transform: none;
+}
+
+.ui-tooltip__kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  margin-right: -2px;
+  font-family: var(--font-sans);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+  line-height: 1;
+  color: var(--text-2);
+  background: var(--surface-5);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-xs);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.ui-tooltip__kbd[hidden] {
+  display: none;
+}
