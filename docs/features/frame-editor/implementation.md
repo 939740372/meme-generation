@@ -1,0 +1,243 @@
+# 详细实现文档：逐帧预览与精修 (frame-editor)
+
+- 状态：implementing
+- Feature slug：frame-editor
+- 分支：feature/frame-editor（基于 feature/modern-desktop-ui 堆叠，见 §3.1）
+- 负责人：Claude (AI pair programmer)
+- 日期：2026-12-17
+
+## 1. 文件和模块计划
+
+### 1.1 Rust（`src-tauri/`）
+
+| 路径 | 变更 | 目的 |
+| --- | --- | --- |
+| `src/frame_edits.rs` | 新增 | 见下方“frame_edits.rs 内容” |
+| `src/frames.rs` | 新增 | 见下方“frames.rs 内容” |
+| `src/lib.rs` | 修改 | 见下方“lib.rs 修改” |
+
+`frame_edits.rs` 内容：
+- `FrameRange` / `FrameOverride` / `FrameHold` / `FrameEdits` 结构体；
+- `NormalizedFrameEdits`：去重、排序、分组后的内部表示；
+- `validate_frame_edits`；
+- `merge_runs`（连续帧号合并为区间）；
+- `enable_expr` / `not_enable_expr`；
+- `timing_chain(F, M, N, skipped, holds)`；
+- `effect_filter`（四种单帧特效）；
+- `frame_signature`（源文件大小 + 修改时间 + 起止 + 帧率 + 速度类型）；
+- `speed_class`；
+- 单元测试。
+
+`frames.rs` 内容：
+- 实例根目录 `instance_root()`，内含 `.lock` 排他锁；`sweep_stale_instances()`、`cleanup_instance_root()`；
+- `TempDirGuard`（RAII）；
+- `validate_task_id`；
+- 三条 async 命令：`extract_frames`、`release_frames`、`render_frame_preview`；
+- 单元测试 + `#[ignore]` 集成测试。
+
+`lib.rs` 修改：
+- 结构体：
+  - `mod frame_edits; mod frames;`；
+  - `RenderPlan.frame_edits`、`TextOverlay.frame_range`（`#[serde(default)]`）；
+  - `ImageAdjustments` 派生 `Hash`；
+  - `scale_text_overlay` 改为结构体更新语法 `..text.clone()`。
+- 滤镜图构建：
+  - 抽取 `base_chain(plan)`；
+  - 抽取 `drawtext_filter(style, content, fontfile, anchor, enable)`，合并 5 份重复 drawtext 代码；
+  - `build_image_adjustments_filter` 拆为返回 `Vec<String>` 的 `image_adjustment_parts`；
+  - `build_filter_graph` 按 design §4.5 重排，注入逐帧 `enable`、时序链、`reverse`。
+- 缺陷修复：
+  - B1：2x 提速移到 `fps` 之前；
+  - B4：调色板尾部补帧；
+  - B5：`escape_drawtext` 重写（`expansion=none`）；
+  - B6：WebP 尾部 `null[vout]`。
+- 校验：`validate_render_plan` 中文字图层上限改为 16，增加逐帧校验与签名校验。
+- 进程与参数：
+  - `build_ffmpeg_args_with_hw` 支持 `-/filter_complex <file>`（存在逐帧修改或 > 8 KiB）；
+  - `task_id` 在 spawn 前生成；
+  - `run_render` 持有 `TempDirGuard`，进度改按 `frame=` 计算（回退 `out_time`/速度系数）。
+- 注册与生命周期：
+  - 注册新命令；
+  - `run()` 改为 `.build()?.run(|_, e| …)`：`RunEvent::Exit` 时终止全部子进程并删除实例根目录；
+  - `setup` 中执行 `sweep_stale_instances()`。
+
+### 1.2 前端（`src/`）
+
+| 路径 | 变更 | 目的 |
+| --- | --- | --- |
+| `lib/desktop.ts` | 修改 | 新类型；`extractFrames`、`releaseFrames`、`renderFramePreview`、`onFramesProgress` 包装；浏览器回退 |
+| `lib/frameMath.ts` | 新增 | 纯函数，只使用 `import type`，便于 Node 直接运行测试，见下方列表 |
+| `state/frames.ts` | 新增 | 见下方列表 |
+| `state/textLayers.ts` | 修改 | `frameSpan`；图层上限 16；`addTextLayerForFrames(range)`；`isLayerVisibleAt(layer, ms)`；`setLayerFrameSpan` |
+| `state/workspace.ts` | 修改 | `buildRenderPlan`：`frameEdits` + 图层 `frameRange`，剔除范围外图层；`resetWorkspace` 清理逐帧状态 |
+| `state/media.ts` / `state/playback.ts` | 修改 | 换视频时释放帧集；`playheadMs` 跟踪 |
+| `state/drafts.ts` | 修改 | 草稿保存/恢复 `frameEditsBySource` 与图层 `frameSpan`（自动保存 watch 增加来源） |
+| `state/history.ts` / `state/queue.ts` | 修改 | 载入计划时恢复逐帧编辑；历史记录保存实际渲染的计划 |
+| `state/templates.ts` | 修改 | 存为模板时排除带 `frameSpan` 的图层 |
+| `state/render.ts` | 修改 | 导出/加入队列前调用 `ensureFreshFrameSet()`；全部跳过时阻止；MP4 原声 + 时序修改时确认提示 |
+| `components/frames/FrameStage.vue` | 新增 | 当前帧图像 + 叠加层（文字/贴纸，复用舞台拖拽坐标换算）+ CSS 近似画质/特效 + 精确渲染图层 + 抽帧进度/失败占位 |
+| `components/frames/FilmStrip.vue` | 新增 | 缩略图条（按显示顺序）、标记、点击/Shift 选择、自动滚动 |
+| `components/frames/FrameTransport.vue` | 新增 | 首/上/播放/下/末帧、循环、帧计数、输出帧数与时长 |
+| `components/frames/FrameInspector.vue` | 新增 | 所选帧信息、跳过、定格（UiSelect）、单帧特效（UiSegmented）、画质覆盖（滑块组 + 预设 + 恢复全局）、该帧文字列表与“添加文字”、精确渲染、清除修改 |
+| `components/stage/StageToolbar.vue` | 修改 | “剪辑 / 逐帧”分段切换 |
+| `components/inspector/InspectorPanel.vue` | 修改 | 逐帧模式增加“帧”Tab 并默认选中 |
+| `components/inspector/TextInspector.vue` | 修改 | 图层“显示范围”（全部帧 / 指定帧），图层列表范围标记 |
+| `components/inspector/CanvasInspector.vue`、`ExportInspector.vue`、`components/stage/TimelineBar.vue` | 修改 | 逐帧模式锁定截取/帧率/裁切/尺寸/预设并提示 |
+| `components/stage/PreviewStage.vue` | 修改 | 剪辑模式仅显示播放头处于范围内的逐帧文字 |
+| `App.vue` | 修改 | 逐帧模式下舞台区域切换为 `FrameStage + FilmStrip + FrameTransport`；键盘快捷键路由 |
+| `tests/frameMath.test.ts` | 新增 | `node --test` 单元测试（Node 22 原生类型剥离，无新依赖） |
+| `package.json` | 修改 | 新增脚本 `"test:unit": "node --test tests/"`（不新增依赖） |
+
+`lib/frameMath.ts` 提供的纯函数：
+- `sampleFps`、`frameDurationMs`；
+- `sourceMsForFrame`、`frameForSourceMs`、`spanToRange`、`rangeToSpan`；
+- `displayIndex`、`estimateFrameCount`；
+- `mergeRuns`、`playbackSequence`；
+- `cssFilterForAdjustments`、`cssFilterForEffect`；
+- `outputToSourcePoint`。
+
+`state/frames.ts` 提供：
+- 状态：模式、帧集、抽帧任务、选区、`frameEditsBySource`、播放、精确渲染；
+- 方法：`enterFrameMode`、`exitFrameMode`、`ensureFreshFrameSet`、`buildFrameEditsForPlan`、`restoreFrameEditsFromPlan`、`clearFrameEdits`、`releaseCurrentFrameSet`。
+
+### 1.3 文档
+
+| 路径 | 变更 |
+| --- | --- |
+| `docs/features/frame-editor/*.md` | 五份文档 |
+| `TODO.md` | P4 增加逐帧编辑条目 |
+
+## 2. 实现步骤
+
+1. 文档：五份 feature 文档 + `TODO.md`，单独提交（`docs: plan frame editor`）。
+2. Rust 纯逻辑（`frame_edits.rs`）与单元测试：
+   - 区间合并、enable 表达式、时序链字符串；
+   - 校验错误码、签名格式、特效映射。
+3. Rust 滤镜图重构：
+   - `base_chain`、`drawtext_filter`、`image_adjustment_parts`；
+   - 先保证无逐帧修改时输出与旧实现一致（既有 41 个测试全绿，修改仅限有意修复的断言）；
+   - 再注入逐帧能力与 B1/B4/B5/B6 修复。
+4. Rust 任务基础设施：
+   - 实例根目录与锁、`TempDirGuard`、`-/filter_complex` 文件、按帧进度；
+   - `extract_frames` / `release_frames` / `render_frame_preview`、退出清理。
+5. Rust `#[ignore]` 集成测试，使用亮度编码样片 + 1×1 回读：
+   - 速度预设 × 格式帧数；
+   - 删除/定格帧序；
+   - enable 只影响目标帧；
+   - 转义与 `textfile` 渲染一致；
+   - GIF 末帧颜色；
+   - WebP + 旋转文字；
+   - 抽帧数 = 导出数；
+   - 单帧 PNG。
+6. 前端：
+   - `desktop.ts` 类型与包装；
+   - `frameMath.ts` + `tests/frameMath.test.ts`；
+   - `state/frames.ts`；
+   - 既有状态模块接入（计划、草稿、历史、队列、模板、重置、换视频）。
+7. 前端组件：
+   - 逐帧舞台、胶片条、播控、帧检查器；
+   - 模式切换、文字显示范围、锁定提示；
+   - 键盘路由。
+8. 浏览器验证：Playwright + Tauri mock。
+   - mock 的 `extract_frames` 通过 harness `/extract` 调用真实 sidecar；
+   - 截图覆盖抽帧中、胶片条、选区、文字范围、精确渲染；
+   - 捕获 `render_gif` 计划 JSON 作为 Rust 测试夹具。
+9. 对抗式审查（滤镜图正确性、状态/持久化一致性、安全与清理），修复问题。
+10. 自测：`git diff --check`、`pnpm install`、`pnpm build`、`pnpm test:unit`、`cargo check --locked`、`cargo test`、`cargo test -- --ignored`、`pnpm tauri:dev` 冒烟；记录到 §5。
+
+## 3. 迁移和兼容
+
+### 3.1 分支堆叠
+
+本分支基于 `feature/modern-desktop-ui`（UI 重构完成后的组件/状态结构）。合并顺序：先合并 modern-desktop-ui，再将本分支 rebase 到最新 main 后合并。这是对 AGENTS.md“分支从最新 main 创建”规则的有意偏离，原因如下：
+- 逐帧编辑器的界面直接建立在新控件库与新布局之上；
+- 若基于旧 App.vue 开发，需要在 4900 行单文件上实现再迁移一次，冲突与返工成本更高。
+
+### 3.2 数据兼容
+
+- RenderPlan / TextOverlay 新字段全部可选（`#[serde(default)]` / TS `?:`）：
+  - 旧草稿、历史、队列、模板可直接读取；
+  - 新数据被旧版本读取时，未知字段被忽略。
+- 草稿版本号保持 `version: 1`，新增字段 `frameEditsBySource`、图层 `frameSpan` 均可缺省。
+- 文字图层上限 4 → 16：旧数据不受影响；降级到旧版本时，超过 4 个图层的草稿仍可加载（旧版仅限制新增），但旧 Rust 校验上限 6 会拒绝导出 > 6 个图层的计划。
+
+### 3.3 有意的全局行为变化（无逐帧修改时也生效）
+
+| 变化 | 旧行为 | 新行为 |
+| --- | --- | --- |
+| 2x 提速 | 2 秒 10fps 输出 11 帧，丢帧不均匀 | 输出 10 帧，均匀取源帧 |
+| GIF 调色板 | 末帧独有颜色被映射为近似色 | 末帧颜色进入调色板 |
+| drawtext 文字 | `'` 截断后续样式，`%` 导出失败，`\` 丢失 | 原样渲染；`%{...}` 不再被展开 |
+| WebP + 旋转/斜体/弧形文字 | 导出失败 | 正常导出 |
+| 倒放 | 倒放在画质/文字之前 | 倒放在叠加之后；全片段叠加的结果不变 |
+| 导出进度 | 2x 约停在 50%，0.5x 提前封顶 | 按输出帧数或速度系数计算 |
+
+### 3.4 回滚
+
+- 代码回滚：`git revert` 本分支合并提交即可，无数据迁移。
+- 回滚后已保存数据的表现：
+  - 带逐帧字段的草稿/队列项仍能被旧版读取，逐帧字段被忽略：全片段生效的文字会显示在所有帧，跳过/定格失效；
+  - 超过 6 个文字图层的计划导出会被旧版校验拒绝。
+- 临时目录：回滚后旧版不再清理 `temp_dir/meme-studio/instances`，可手动删除，或由系统临时目录清理处理。
+
+## 4. 测试计划
+
+| 场景 | 类型 | 操作/命令 | 预期结果 |
+| --- | --- | --- | --- |
+| 区间合并 / enable 表达式 / 时序链字符串 | Rust 单元 | `cargo test frame_edits` | 字符串与设计一致；空输入不生成滤镜 |
+| 校验 | Rust 单元 | 越界帧号、重复帧、跳过+定格、全部跳过、repeat 超界、未知特效、签名不一致、图层 > 16 | 对应错误码 |
+| 无逐帧修改时滤镜图不变 | Rust 单元 | 既有 41 个测试 | 全绿（有意修复的断言同步更新并在提交说明） |
+| drawtext 转义 | Rust 单元 + 集成 | `it's 100% a\b: c, d` 等 | 单元断言字面量；集成中与 `textfile=` 渲染的帧哈希一致 |
+| 逐帧画质/特效/文字落点 | Rust 集成（ignored） | 亮度编码样片，enable 第 k 帧 | 只有第 k 帧亮度变化 |
+| 删除/定格 × 速度预设 × 格式 | Rust 集成（ignored） | none/fast2x/slow05x/reverse × gif/webp/mp4/avif | 帧序与时长精确；AVIF 计数取第 2 路流 |
+| 抽帧数 = 导出数 | Rust 集成（ignored） | 每种速度预设 | 相等 |
+| GIF 末帧颜色 | Rust 集成（ignored） | 末帧红块 | 输出末帧红色保留 |
+| WebP + 旋转文字 | Rust 集成（ignored） | 旋转 15° 文字 | 导出成功 |
+| 长滤镜图走文件 | Rust 单元 + 集成 | 构造 > 8 KiB 图 | 参数含 `-/filter_complex <path>`；任务结束文件删除 |
+| 实例锁与清理 | Rust 单元 | 伪造“已退出实例”目录；`release_frames` 传根外路径或 `..` | 已退出实例目录被删除，运行中实例保留；非法路径被拒绝 |
+| 单帧精确渲染 | Rust 集成（ignored） | 第 K 帧 | 返回有效 PNG data URL |
+| frameMath | Node 单元 | `pnpm test:unit` | 换算、显示顺序、播放序列、区间与坐标换算正确 |
+| 前端载荷可被 Rust 接收 | Rust 单元 | Playwright 捕获的 plan JSON 夹具反序列化 + 构图 | 成功；字段齐全 |
+| 逐帧交互 | Playwright | 进入逐帧、抽帧进度、选择/Shift 选择、键盘导航、添加文字、画质覆盖、特效、跳过/定格、播放、精确渲染、导出 | 截图与 mock 日志符合预期 |
+| 持久化 | Playwright | 编辑后刷新恢复草稿；历史载入；队列加入 | 逐帧修改完整恢复 |
+| 构建 | 命令 | `pnpm build`、`cargo check --locked` | 通过 |
+| 桌面冒烟 | 手工 | `pnpm tauri:dev`：导入视频 → 逐帧 → 编辑 → 导出 GIF | 输出符合预期，临时目录在退出后删除 |
+
+## 5. 自测记录
+
+- 环境：（待填写）
+- 日期：（待填写）
+- git diff --check：（待填写）
+- pnpm build：（待填写）
+- 前端单元测试：（待填写）
+- Rust check：（待填写）
+- Rust 单元/集成测试：（待填写）
+- 桌面冒烟：（待填写）
+- 功能验收：（待填写）
+- 未覆盖平台：（待填写）
+
+## 6. 已知限制
+
+- 逐帧贴纸、画笔、关键帧动画、撤销/重做不在本次范围。
+- MP4 原声不随删除/定格剪辑：导出前提示，由用户确认。
+- 精确渲染为调色板量化前的画面（GIF 最终颜色受 256 色调色板影响）。
+- 抽帧上限 600 帧；超过时需缩短片段或降低帧率。
+- Windows sidecar（yt-dlp master 构建）上的 `-/filter_complex` 与时序链未实机验证；Linux 未实机验证。
+
+## 7. 风险和回滚
+
+- 风险：
+  - 滤镜图重排影响既有导出；
+  - drawtext 转义变化影响特殊字符文字；
+  - 2x 提速输出帧数变化；
+  - 临时目录清理误删。
+- 监控信号：
+  - 既有 Rust 测试与新增集成测试；
+  - 导出失败率（错误码 `FFMPEG_FAILED`）；
+  - 用户反馈“文字消失/错位”；
+  - 临时目录残留。
+- 回滚方式：见 §3.4。
+
+## 8. 与设计的差异
+
+无（实现过程中如有差异在此记录）。
