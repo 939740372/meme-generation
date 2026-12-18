@@ -17,6 +17,10 @@ use std::{
 };
 use tauri::{AppHandle, Emitter, State};
 
+mod frame_edits;
+
+use frame_edits::{FrameEdits, FrameRange};
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AppError {
@@ -120,6 +124,10 @@ struct TextOverlay {
     pub is_italic: Option<bool>,
     pub shadow_offset: Option<u32>,
     pub shadow_color: Option<String>,
+    /// Source-order frame range (inclusive) in which the layer is visible.
+    /// Only honoured when the plan carries `frame_edits`; `None` = all frames.
+    #[serde(default)]
+    pub frame_range: Option<FrameRange>,
 }
 
 impl TextOverlay {
@@ -139,7 +147,7 @@ struct ImageOverlay {
     width: u32,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 struct ImageAdjustments {
     #[serde(default)]
@@ -191,6 +199,9 @@ struct RenderPlan {
     source_width: Option<u32>,
     #[serde(default)]
     source_height: Option<u32>,
+    /// Per-frame edits made in frame mode (see `frame_edits.rs`).
+    #[serde(default)]
+    frame_edits: Option<FrameEdits>,
 }
 
 impl RenderPlan {
@@ -591,6 +602,41 @@ fn is_hex_color(value: &str) -> bool {
         && value[1..].chars().all(|character| character.is_ascii_hexdigit())
 }
 
+/// Range checks shared by the global adjustments and per-frame overrides.
+fn validate_image_adjustments(adj: &ImageAdjustments) -> CommandResult<()> {
+    if let Some(b) = adj.brightness {
+        if !(-100..=100).contains(&b) {
+            return Err(app_error("INVALID_IMAGE_ADJUSTMENTS", "亮度调节范围必须在 -100 到 100 之间。"));
+        }
+    }
+    if let Some(c) = adj.contrast {
+        if !(-100..=100).contains(&c) {
+            return Err(app_error("INVALID_IMAGE_ADJUSTMENTS", "对比度调节范围必须在 -100 到 100 之间。"));
+        }
+    }
+    if let Some(s) = adj.saturation {
+        if !(-100..=100).contains(&s) {
+            return Err(app_error("INVALID_IMAGE_ADJUSTMENTS", "饱和度调节范围必须在 -100 到 100 之间。"));
+        }
+    }
+    if let Some(sh) = adj.sharpen {
+        if sh > 100 {
+            return Err(app_error("INVALID_IMAGE_ADJUSTMENTS", "锐化强度必须在 0 到 100 之间。"));
+        }
+    }
+    if let Some(bl) = adj.blur {
+        if bl > 100 {
+            return Err(app_error("INVALID_IMAGE_ADJUSTMENTS", "模糊强度必须在 0 到 100 之间。"));
+        }
+    }
+    if let Some(h) = adj.hue {
+        if !(-180..=180).contains(&h) {
+            return Err(app_error("INVALID_IMAGE_ADJUSTMENTS", "色相偏移必须在 -180° 到 180° 之间。"));
+        }
+    }
+    Ok(())
+}
+
 fn validate_render_plan(plan: &RenderPlan, media: &MediaInfo) -> CommandResult<()> {
     if !plan.start_secs.is_finite()
         || !plan.end_secs.is_finite()
@@ -687,36 +733,7 @@ fn validate_render_plan(plan: &RenderPlan, media: &MediaInfo) -> CommandResult<(
     }
 
     if let Some(adj) = &plan.image_adjustments {
-        if let Some(b) = adj.brightness {
-            if !(-100..=100).contains(&b) {
-                return Err(app_error("INVALID_IMAGE_ADJUSTMENTS", "亮度调节范围必须在 -100 到 100 之间。"));
-            }
-        }
-        if let Some(c) = adj.contrast {
-            if !(-100..=100).contains(&c) {
-                return Err(app_error("INVALID_IMAGE_ADJUSTMENTS", "对比度调节范围必须在 -100 到 100 之间。"));
-            }
-        }
-        if let Some(s) = adj.saturation {
-            if !(-100..=100).contains(&s) {
-                return Err(app_error("INVALID_IMAGE_ADJUSTMENTS", "饱和度调节范围必须在 -100 到 100 之间。"));
-            }
-        }
-        if let Some(sh) = adj.sharpen {
-            if sh > 100 {
-                return Err(app_error("INVALID_IMAGE_ADJUSTMENTS", "锐化强度必须在 0 到 100 之间。"));
-            }
-        }
-        if let Some(bl) = adj.blur {
-            if bl > 100 {
-                return Err(app_error("INVALID_IMAGE_ADJUSTMENTS", "模糊强度必须在 0 到 100 之间。"));
-            }
-        }
-        if let Some(h) = adj.hue {
-            if !(-180..=180).contains(&h) {
-                return Err(app_error("INVALID_IMAGE_ADJUSTMENTS", "色相偏移必须在 -180° 到 180° 之间。"));
-            }
-        }
+        validate_image_adjustments(adj)?;
     }
 
     if let Some(bgm) = &plan.bgm_overlay {
@@ -947,23 +964,12 @@ fn scale_text_overlay(text: &TextOverlay, crop_x: u32, crop_y: u32, scale_factor
         }
     });
     TextOverlay {
-        id: text.id.clone(),
-        text: text.text.clone(),
         x: scaled_x,
         y: scaled_y,
         size: scaled_size,
-        color: text.color.clone(),
         stroke_width: scaled_stroke,
-        stroke_color: text.stroke_color.clone(),
-        use_box: text.use_box,
-        box_color: text.box_color.clone(),
-        box_opacity: text.box_opacity,
-        visible: text.visible,
-        rotation: text.rotation,
-        arc_radius: text.arc_radius,
-        is_italic: text.is_italic,
         shadow_offset: scaled_shadow,
-        shadow_color: text.shadow_color.clone(),
+        ..text.clone()
     }
 }
 
