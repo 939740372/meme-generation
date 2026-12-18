@@ -5,7 +5,7 @@
 //! ```text
 //! {temp_dir}/meme-studio-{uid}/instances/{pid}-{start_nanos}/    (Windows: meme-studio/)
 //! ├── .lock                       exclusive lock held for the whole process lifetime
-//! ├── frames/{task_id}/           frame_00000.jpg … (extract_frames; removed by release_frames)
+//! ├── frames/{task_id}-{seq}/     frame_00000.jpg … (extract_frames; removed by release_frames)
 //! └── graphs/{task_id}.txt        filter graphs passed with -/filter_complex (removed after FFmpeg exits)
 //! ```
 //!
@@ -673,6 +673,20 @@ fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
+/// image2 output pattern `{dir}/frame_%05d.jpg`. The muxer reads every `%` of
+/// the path as a directive, so a `%` in the directory (a user name in %TEMP%
+/// or TMPDIR) is written as `%%`.
+fn image2_pattern(dir: &Path) -> CommandResult<String> {
+    let dir = path_to_string(dir)?.replace('%', "%%");
+    path_to_string(&Path::new(&dir).join("frame_%05d.jpg"))
+}
+
+/// Directory names of extractions are unique per process: `{task_id}-{seq}`.
+fn next_extraction_seq() -> u64 {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
 /// `[hwaccel] -ss S -t D -i input -filter_complex [0:v]<base chain>[vout] … frame_%05d.jpg`:
 /// the export's input arguments and base chain, one JPEG per frame, file index = frame n.
 fn extract_args(plan: &RenderPlan, hw_info: &HardwareAccelerationInfo, pattern: String) -> Vec<String> {
@@ -739,12 +753,14 @@ pub(crate) fn run_extract_frames(
         plan.video_filter.as_deref(),
     )?;
 
-    let dir = root.join(FRAMES_DIR).join(task_id);
-    // Frames of an earlier extraction with the same id must not be counted.
-    remove_path(&dir);
+    // A fresh directory per extraction: a re-extraction with the same id, or an
+    // id that differs only in case on a case-insensitive file system, never
+    // touches another frame set.
+    let dir = root
+        .join(FRAMES_DIR)
+        .join(format!("{task_id}-{}", next_extraction_seq()));
     let guard = reservation.create_dir(&dir)?;
-    let pattern = path_to_string(&guard.path().join("frame_%05d.jpg"))?;
-    let args = extract_args(&plan, cached_hardware_info(), pattern);
+    let args = extract_args(&plan, cached_hardware_info(), image2_pattern(guard.path())?);
 
     if reservation.is_cancelled() {
         return Err(cancelled_error());
@@ -832,7 +848,8 @@ pub(crate) fn run_extract_frames(
 }
 
 /// Extracts the frames of the plan's clip as JPEGs (one per base-chain frame,
-/// file index = frame n) and emits `frames_progress`. Cancel with
+/// file index = frame n) into a fresh `frames/{taskId}-{seq}` directory and
+/// emits `frames_progress`. Use a new task id per extraction. Cancel with
 /// `cancel_render(taskId)`, also right after invoking (the cancel is kept for
 /// a few seconds; `cancel_render` then still answers `TASK_NOT_FOUND`): the
 /// command then fails with `CANCELLED`, unless it had already finished, in
@@ -1186,6 +1203,15 @@ mod tests {
         // Nothing new can start.
         assert_eq!(sleeper(&state, "render-2", None).err().unwrap().code, "CANCELLED");
         assert_eq!(TaskReservation::acquire(&state, "frames-2").err().unwrap().code, "CANCELLED");
+    }
+
+    #[test]
+    fn image2_pattern_escapes_percent_signs() {
+        let dir = Path::new("tmp").join("50%off").join("a%dz");
+        let expected = Path::new("tmp").join("50%%off").join("a%%dz").join("frame_%05d.jpg");
+        assert_eq!(image2_pattern(&dir).unwrap(), expected.to_str().unwrap());
+        let plain = Path::new("tmp").join("frames").join("clip-1");
+        assert_eq!(image2_pattern(&plain).unwrap(), plain.join("frame_%05d.jpg").to_str().unwrap());
     }
 
     #[cfg(unix)]

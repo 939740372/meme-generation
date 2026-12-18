@@ -1239,7 +1239,13 @@ fn extracts_previews_and_exports_with_ffmpeg() {
     };
     let cancelled = frames::run_extract_frames(&state, plan.clone(), "frames-it-cancel", &root, &cancel);
     assert_eq!(cancelled.err().unwrap().code, "CANCELLED");
-    assert!(!root.join(frames::FRAMES_DIR).join("frames-it-cancel").exists());
+    let frame_dirs = || -> Vec<String> {
+        fs::read_dir(root.join(frames::FRAMES_DIR))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
+    };
+    assert!(!frame_dirs().iter().any(|name| name.starts_with("frames-it-cancel")), "{:?}", frame_dirs());
     assert!(state.processes.lock().unwrap().is_empty());
 
     // Preview of frame 7, without and with frame edits (graph file).
@@ -1297,6 +1303,60 @@ fn extracts_previews_and_exports_with_ffmpeg() {
     frames::release_frames_in(&root, &set.dir).unwrap();
     assert!(!Path::new(&set.dir).exists());
     assert!(state.processes.lock().unwrap().is_empty());
+}
+
+#[test]
+#[ignore = "runs the FFmpeg sidecar"]
+fn every_extraction_gets_its_own_directory() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let clip = Clip::new("frame-dirs");
+    // `%` in the temp path (a user name in TMPDIR or %TEMP%) is not an image2 directive.
+    let root = clip.path("50%off").join("a%dz");
+    let plan = clip.plan("gif", None);
+    let extract = |task_id: &str| frames::run_extract_frames(&clip.state, plan.clone(), task_id, &root, &|_, _| {});
+    let first = extract("clip").unwrap_or_else(|error| panic!("{} {}", error.code, error.message));
+    assert_eq!(first.frame_count, 20);
+    assert!(Path::new(&first.dir).starts_with(root.join(frames::FRAMES_DIR)), "{}", first.dir);
+    // An id that differs only in case (the same directory on a case-insensitive
+    // file system) and a second extraction with the same id: new directories,
+    // earlier frame sets stay intact.
+    let upper = extract("CLIP").unwrap();
+    let again = extract("clip").unwrap();
+    let mut dirs = vec![first.dir.clone(), upper.dir.clone(), again.dir.clone()];
+    dirs.sort_by_key(|dir| dir.to_lowercase());
+    dirs.dedup_by_key(|dir| dir.to_lowercase());
+    assert_eq!(dirs.len(), 3, "{dirs:?}");
+    let intact = |set: &frames::FrameSetResult| {
+        let shown: Vec<u8> = set.frames.iter().flat_map(|frame| lumas(Path::new(&frame.path))).collect();
+        let expected: Vec<u8> = clip.source.iter().step_by(2).copied().collect();
+        assert_close(&shown, &expected, 3);
+    };
+    for set in [&first, &upper, &again] {
+        intact(set);
+    }
+    frames::release_frames_in(&root, &first.dir).unwrap();
+    assert!(!Path::new(&first.dir).exists());
+    intact(&again);
+    intact(&upper);
+
+    // cancel_render right after extract_frames, before the command reserved the
+    // id: the extraction stops before FFmpeg starts.
+    assert_eq!(cancel_task(&clip.state, "early").unwrap_err().code, "TASK_NOT_FOUND");
+    let started = Mutex::new(false);
+    let cancelled = frames::run_extract_frames(&clip.state, plan.clone(), "early", &root, &|_, _| {
+        *started.lock().unwrap() = true;
+    });
+    assert_eq!(cancelled.err().map(|error| error.code).as_deref(), Some("CANCELLED"));
+    assert!(!*started.lock().unwrap(), "FFmpeg never ran");
+    assert_eq!(fs::read_dir(root.join(frames::FRAMES_DIR)).unwrap().count(), 2, "only the two live sets");
+    // The cancel was consumed: the next extraction with that id runs.
+    let rerun = extract("early").unwrap();
+    for set in [upper, again, rerun] {
+        frames::release_frames_in(&root, &set.dir).unwrap();
+    }
+    assert_eq!(fs::read_dir(root.join(frames::FRAMES_DIR)).unwrap().count(), 0);
 }
 
 #[test]
