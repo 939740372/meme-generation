@@ -339,6 +339,26 @@ fn secs_to_ms(secs: f64) -> i64 {
     }
 }
 
+/// Upper bound of the frames the base chain can produce, for a preview
+/// without a frame set (design §4.2). The input trim keeps up to
+/// ⌈duration × sourceFps⌉ source frames counted from the first one at or after
+/// `start` (up to one source frame later), and `fps` rounds both ends, so
+/// `estimate_frame_count` is often one short: the bound is
+/// ⌈(duration + 1/sourceFps) × sampleFps⌉ + 1 (estimate + 2 when the source
+/// rate is unknown). An index past the real end selects nothing.
+pub(crate) fn max_frame_count(start_secs: f64, end_secs: f64, sample_fps: f64, source_fps: f64) -> u32 {
+    let estimate = estimate_frame_count(start_secs, end_secs, sample_fps);
+    if !(source_fps.is_finite() && source_fps > 0.0) {
+        return estimate.saturating_add(2);
+    }
+    let upper = ((end_secs - start_secs + 1.0 / source_fps) * sample_fps).ceil() + 1.0;
+    if upper.is_finite() && upper >= 1.0 {
+        estimate.max(upper.min(f64::from(u32::MAX)) as u32)
+    } else {
+        estimate
+    }
+}
+
 /// Source part of a frame-set signature:
 /// `v2:{len}:{mtime_ms}:{start_ms}:{end_ms}:{fps}:{speed}`. Everything that
 /// changes which source frames become frame `n` is included.
@@ -1184,6 +1204,24 @@ mod tests {
 
         let missing = frame_source_key("/path/not/exist.mp4", 0.0, 1.0, 10, None);
         assert_eq!(missing.expect_err("missing input").code, "INPUT_NOT_FOUND");
+    }
+
+    #[test]
+    fn bounds_the_frame_count_with_the_last_source_frame() {
+        // 0.5–1.54 s at 10 fps from 20 fps: estimated 10, FFmpeg gives 11
+        // (source frame 30 lasts until 1.55 s).
+        assert_eq!(estimate_frame_count(0.5, 1.54, 10.0), 10);
+        assert_eq!(max_frame_count(0.5, 1.54, 10.0, 20.0), 12);
+        // 0–60.04 s: estimated 600, FFmpeg gives 601.
+        assert_eq!(max_frame_count(0.0, 60.04, 10.0, 20.0), 602);
+        // 0–2.5 s at 12 fps from 25 fps, starting between source frames
+        // (2.487 s): estimated 30, FFmpeg gives 31.
+        assert_eq!(max_frame_count(2.487, 4.987, 12.0, 25.0), 32);
+        // A 5 fps source sampled at 10 fps: its last frame covers two slots.
+        assert_eq!(max_frame_count(0.0, 1.0, 10.0, 5.0), 13);
+        // Unknown source rate.
+        assert_eq!(max_frame_count(0.5, 1.54, 10.0, 0.0), 12);
+        assert_eq!(max_frame_count(0.5, 1.54, 10.0, f64::NAN), 12);
     }
 
     #[test]

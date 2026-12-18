@@ -559,6 +559,9 @@ pub(crate) fn run_extract_frames(
     validate_frame_source(&plan, &media)?;
     let sample_fps = frame_edits::sample_fps(plan.fps, plan.video_filter.as_deref());
     let estimate = frame_edits::estimate_frame_count(plan.start_secs, plan.end_secs, sample_fps);
+    // The estimate can be one short, so the real count is checked again after
+    // extracting. A bound that never falls short (`max_frame_count`) would
+    // reject clips with exactly 600 frames (20 s at 30 fps from a 30 fps source).
     if estimate > frame_edits::MAX_FRAME_COUNT {
         return Err(too_many_frames(estimate));
     }
@@ -788,21 +791,30 @@ pub(crate) fn run_frame_preview(
     let media = probe_media(Path::new(&plan.input_path))?;
     fill_source_size(&mut plan, &media);
     validate_preview_plan(&plan, &media)?;
-    let frame_count = match &plan.frame_edits {
-        Some(edits) => edits.frame_count,
-        None => frame_edits::estimate_frame_count(
-            plan.start_secs,
-            plan.end_secs,
-            frame_edits::sample_fps(plan.fps, plan.video_filter.as_deref()),
+    // With a frame set its count is exact. Without one, every index the base
+    // chain can produce is allowed (the estimate is often one frame short); an
+    // index past the real end selects nothing and is reported below.
+    let (frame_limit, known_count) = match &plan.frame_edits {
+        Some(edits) => (edits.frame_count, true),
+        None => (
+            frame_edits::max_frame_count(
+                plan.start_secs,
+                plan.end_secs,
+                frame_edits::sample_fps(plan.fps, plan.video_filter.as_deref()),
+                media.fps,
+            ),
+            false,
         ),
     };
     let out_of_range = || {
-        app_error(
-            "FRAME_OUT_OF_RANGE",
-            format!("帧号 {} 超出范围（共 {} 帧）。", frame_index, frame_count),
-        )
+        let message = if known_count {
+            format!("帧号 {frame_index} 超出范围（共 {frame_limit} 帧）。")
+        } else {
+            format!("帧号 {frame_index} 超出所选片段的帧范围。")
+        };
+        app_error("FRAME_OUT_OF_RANGE", message)
     };
-    if frame_index >= frame_count {
+    if frame_index >= frame_limit {
         return Err(out_of_range());
     }
 

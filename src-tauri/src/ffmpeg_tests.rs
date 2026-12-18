@@ -1255,3 +1255,55 @@ fn extracts_previews_and_exports_with_ffmpeg() {
     assert!(!Path::new(&set.dir).exists());
     assert!(state.processes.lock().unwrap().is_empty());
 }
+
+#[test]
+#[ignore = "runs the FFmpeg sidecar"]
+fn frame_counts_include_the_last_source_frame() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let clip = Clip::new("frame-bounds");
+    let root = clip.root();
+    // 0.5–1.54 s at 10 fps: the estimate is 10 frames, but source frame 30
+    // (1.50 s) lasts until 1.55 s, so the base chain gives 11.
+    let plan = RenderPlan { start_secs: 0.5, end_secs: 1.54, ..clip.plan("mp4", None) };
+    assert_eq!(frame_edits::estimate_frame_count(0.5, 1.54, 10.0), 10);
+    // The last frame can be previewed before any extraction; past it nothing
+    // is selected (index 11) or FFmpeg does not even run (index 12).
+    let last = preview_rgb(&clip, &plan, 10);
+    for frame in [11, 12] {
+        let error = frames::run_frame_preview(&clip.state, plan.clone(), frame, Some(&root)).unwrap_err();
+        assert_eq!(error.code, "FRAME_OUT_OF_RANGE", "frame {frame}");
+    }
+    let set = frames::run_extract_frames(&clip.state, plan.clone(), "bounds", &root, &|_, _| {}).unwrap();
+    assert_eq!(set.frame_count, 11);
+    let extracted = lumas(Path::new(&set.frames[10].path));
+    let previewed = last.chunks(3).nth(WIDTH * (HEIGHT / 2) + WIDTH / 2).unwrap()[1];
+    assert!(extracted[0].abs_diff(previewed) <= 4, "preview {previewed} vs frame {extracted:?}");
+
+    // The frame count is part of the signature: another count is stale.
+    let media = probe_media(&clip.input).unwrap();
+    let edits = FrameEdits { frame_count: 11, signature: set.signature.clone(), ..Default::default() };
+    let stale = RenderPlan { frame_edits: Some(FrameEdits { frame_count: 10, ..edits.clone() }), ..plan.clone() };
+    assert_eq!(validate_render_plan(&stale, &media).unwrap_err().code, "FRAME_EDITS_STALE");
+    let output = export(&clip, RenderPlan { frame_edits: Some(edits), ..plan.clone() });
+    assert_eq!(counted_frames(&output), 11);
+    frames::release_frames_in(&root, &set.dir).unwrap();
+
+    // The 600-frame limit applies to the real count: 20 s at 30 fps from a
+    // 30 fps source is exactly 600 frames (a bound that ignores where the
+    // source frames sit would say 601); 0–60.04 s at 10 fps from 20 fps is
+    // estimated at 600 but gives 601.
+    let thirty = clip.path("thirty.mkv");
+    ffmpeg(&["-f", "lavfi", "-i", "color=c=gray:s=64x36:r=30:d=21", "-c:v", "ffv1", path_str(&thirty)]);
+    let at_limit = RenderPlan { input_path: path_str(&thirty).to_string(), end_secs: 20.0, fps: 30, ..clip.plan("gif", None) };
+    let full = frames::run_extract_frames(&clip.state, at_limit, "at-limit", &root, &|_, _| {}).unwrap();
+    assert_eq!(full.frame_count, 600);
+    frames::release_frames_in(&root, &full.dir).unwrap();
+    let twenty = clip.path("twenty.mkv");
+    ffmpeg(&["-f", "lavfi", "-i", "color=c=gray:s=64x36:r=20:d=61", "-c:v", "ffv1", path_str(&twenty)]);
+    let over = RenderPlan { input_path: path_str(&twenty).to_string(), end_secs: 60.04, ..clip.plan("gif", None) };
+    let result = frames::run_extract_frames(&clip.state, over, "over-limit", &root, &|_, _| {});
+    assert_eq!(result.err().map(|error| error.code).as_deref(), Some("TOO_MANY_FRAMES"));
+    assert_eq!(fs::read_dir(root.join(frames::FRAMES_DIR)).unwrap().count(), 0, "no frames are left");
+}
