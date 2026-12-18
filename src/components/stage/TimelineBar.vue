@@ -3,13 +3,17 @@
  * 播控时间栏（原 App.vue R6，L3359–3437）：播放/静音、当前时间/总时长、起止时间、截取时长与时间轴。
  * 状态与处理器全部来自 "@/state"（与原模板绑定同名），本组件只负责视图。
  * 原整栏 v-if="media"；现在常驻，无媒体时为禁用外观（按钮/输入禁用，轨道不渲染选区与手柄）。
+ * 逐帧模式中本栏由 App.vue 以 v-show 隐藏（保持挂载）；截取范围在逐帧模式中锁定（frame-editor design §2.1）：
+ * 起止输入禁用、轨道不响应点击与拖拽，并在起止输入前显示锁图标。
  */
 import { computed, ref, watch, type ComponentPublicInstance } from "vue";
-import { ArrowRight, Pause, Play, Volume2, VolumeX } from "@lucide/vue";
+import { ArrowRight, Lock, Pause, Play, Volume2, VolumeX } from "@lucide/vue";
 import { UiBadge, UiIconButton, UiNumberField, vTooltip } from "@/components/ui";
 import {
   endPercent,
   endSecs,
+  FRAME_LOCK_HINT,
+  isFrameModeLocked,
   isNativeVideoSupported,
   isPreviewMuted,
   isPreviewPlaying,
@@ -29,6 +33,27 @@ import {
   togglePlayPreview,
   togglePreviewMute,
 } from "@/state";
+
+/** 逐帧模式锁定项的统一提示（design §2.1“逐帧模式锁定”）。 */
+
+/** 截取范围可编辑：有媒体且不在逐帧模式。 */
+const rangeEditable = computed(() => Boolean(media.value) && !isFrameModeLocked.value);
+
+function onTrackClick(event: MouseEvent): void {
+  if (rangeEditable.value) onTimelineTrackClick(event);
+}
+
+function onRangePointerDown(event: PointerEvent): void {
+  if (rangeEditable.value) startDragRange(event);
+}
+
+function onStartHandlePointerDown(event: PointerEvent): void {
+  if (rangeEditable.value) startDragStartHandle(event);
+}
+
+function onEndHandlePointerDown(event: PointerEvent): void {
+  if (rangeEditable.value) startDragEndHandle(event);
+}
 
 /** 原 ref="timelineTrackRef"：拖拽/点击处理器用它的 getBoundingClientRect() 把指针 X 换算为秒。 */
 function setTrackRef(el: Element | ComponentPublicInstance | null): void {
@@ -145,6 +170,15 @@ function secondsText(value: number): string {
       </div>
 
       <div class="tl-range">
+        <span
+          v-if="isFrameModeLocked"
+          v-tooltip="FRAME_LOCK_HINT"
+          class="tl-lock"
+          role="img"
+          :aria-label="FRAME_LOCK_HINT"
+        >
+          <Lock :size="14" :stroke-width="1.75" aria-hidden="true" />
+        </span>
         <!-- 原 v-model.number + step="0.1"：键入值原样保留（可精确到 0.01 秒，与拖拽一致），step 只影响 ↑↓ 步进 → :snap="false" -->
         <div v-tooltip="'片段开始时间（秒）'" class="tl-time-field">
           <UiNumberField
@@ -156,7 +190,7 @@ function secondsText(value: number): string {
             :step="0.1"
             :snap="false"
             :precision="2"
-            :disabled="!media"
+            :disabled="!rangeEditable"
             aria-label="片段开始时间（秒）"
           />
         </div>
@@ -172,7 +206,7 @@ function secondsText(value: number): string {
             :step="0.1"
             :snap="false"
             :precision="2"
-            :disabled="!media"
+            :disabled="!rangeEditable"
             aria-label="片段结束时间（秒）"
           />
         </div>
@@ -182,23 +216,25 @@ function secondsText(value: number): string {
 
     <div
       :ref="setTrackRef"
-      v-tooltip="media ? { text: '点击或拖动滑块调整时间范围', delay: 700 } : null"
+      v-tooltip="
+        media ? (isFrameModeLocked ? FRAME_LOCK_HINT : { text: '点击或拖动滑块调整时间范围', delay: 700 }) : null
+      "
       class="tl-track"
-      :class="{ 'is-empty': !media }"
-      @click="onTimelineTrackClick"
+      :class="{ 'is-empty': !media, 'is-locked': media && isFrameModeLocked }"
+      @click="onTrackClick"
     >
       <div class="tl-ticks" aria-hidden="true"></div>
       <template v-if="media">
         <div
-          v-tooltip="{ text: '拖拽可整体平移选区', delay: 700 }"
+          v-tooltip="rangeEditable ? { text: '拖拽可整体平移选区', delay: 700 } : null"
           class="tl-selection"
           :style="{ left: `${startPercent}%`, width: `${rangePercent}%` }"
-          @pointerdown.stop="startDragRange"
+          @pointerdown.stop="onRangePointerDown"
         >
           <div class="tl-selection-glow"></div>
         </div>
         <div
-          v-tooltip="'拖拽调整开始时间'"
+          v-tooltip="rangeEditable ? '拖拽调整开始时间' : null"
           class="tl-handle tl-handle--start"
           :style="{ left: `${startPercent}%` }"
           role="slider"
@@ -208,12 +244,13 @@ function secondsText(value: number): string {
           :aria-valuemax="mediaDuration"
           :aria-valuenow="startSecs"
           :aria-valuetext="secondsText(startSecs)"
-          @pointerdown.stop="startDragStartHandle"
+          :aria-disabled="isFrameModeLocked || undefined"
+          @pointerdown.stop="onStartHandlePointerDown"
         >
           <span class="tl-handle-bar"></span>
         </div>
         <div
-          v-tooltip="'拖拽调整结束时间'"
+          v-tooltip="rangeEditable ? '拖拽调整结束时间' : null"
           class="tl-handle tl-handle--end"
           :style="{ left: `${endPercent}%` }"
           role="slider"
@@ -223,7 +260,8 @@ function secondsText(value: number): string {
           :aria-valuemax="mediaDuration"
           :aria-valuenow="endSecs"
           :aria-valuetext="secondsText(endSecs)"
-          @pointerdown.stop="startDragEndHandle"
+          :aria-disabled="isFrameModeLocked || undefined"
+          @pointerdown.stop="onEndHandlePointerDown"
         >
           <span class="tl-handle-bar"></span>
         </div>
@@ -339,6 +377,18 @@ function secondsText(value: number): string {
   color: var(--text-4);
 }
 
+/* 逐帧模式锁定标记（起止输入之前） */
+.tl-lock {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  color: var(--text-3);
+  border-radius: var(--radius-xs);
+}
+
 .tl-clip-badge {
   flex: none;
   margin-left: var(--space-1-5);
@@ -367,6 +417,17 @@ function secondsText(value: number): string {
 .tl-track.is-empty {
   cursor: default;
   opacity: 0.45;
+}
+
+/* 逐帧模式锁定：轨道只读（不响应点击与拖拽） */
+.tl-track.is-locked,
+.tl-track.is-locked .tl-selection,
+.tl-track.is-locked .tl-handle {
+  cursor: not-allowed;
+}
+
+.tl-track.is-locked {
+  opacity: 0.6;
 }
 
 .tl-ticks {

@@ -11,7 +11,12 @@
 // - 拖拽元素不对 left / top / width / height / transform 做过渡。
 //
 // 本组件自行维护舞台尺寸：挂载时创建 ResizeObserver（窗口缩放、素材面板展开都会改变舞台尺寸）。
-import { computed, onBeforeUnmount, onMounted } from "vue";
+// 逐帧模式中由 App.vue 以 v-show 隐藏（保持挂载：视频元素与 ResizeObserver 不重建）。
+//
+// 逐帧文字（带显示范围 frameSpan 的图层，frame-editor design §2.1）只在播放头 playheadMs 处于范围内时绘制。
+// timeupdate 约 4 Hz，几帧长的范围会晚出现或被跳过：存在这类图层且视频播放中时，逐个动画帧从 <video>
+// 读取 currentTime 写入 playheadMs。
+import { computed, onBeforeUnmount, onMounted, watch } from "vue";
 import { Film, MoveDiagonal2, Pause, Play, TriangleAlert, Upload } from "@lucide/vue";
 import { UiButton, UiEmptyState, vTooltip } from "@/components/ui";
 import {
@@ -44,11 +49,13 @@ import {
   isDraggingCrop,
   isDraggingImage,
   isDraggingText,
+  isLayerVisibleAtPlayhead,
   isNativeVideoSupported,
   isPreviewMuted,
   isPreviewPlaying,
   isResizingImage,
   media,
+  playheadMs,
   previewVideoRef,
   sharpenKernelMatrix,
   stageRef,
@@ -72,6 +79,43 @@ const playControlLabel = computed(() =>
   isPreviewPlaying.value ? "暂停循环预览 (空格键)" : "开始循环预览所选片段 (空格键)",
 );
 
+/* ---------- 逐帧文字：按播放头显示 ---------- */
+
+/**
+ * 播放头不在显示范围内、此刻不绘制的图层 id。以字符串键计算：播放中 playheadMs 逐帧变化，
+ * 只有可见集合真正变化时舞台才重新渲染。
+ */
+const hiddenRangedLayerKey = computed(() =>
+  JSON.stringify(
+    textLayers.value.filter((layer) => layer.frameSpan && !isLayerVisibleAtPlayhead(layer)).map((layer) => layer.id),
+  ),
+);
+const hiddenRangedLayerIds = computed(() => new Set<string>(JSON.parse(hiddenRangedLayerKey.value) as string[]));
+
+const hasRangedTextLayers = computed(() => useText.value && textLayers.value.some((layer) => Boolean(layer.frameSpan)));
+
+let playheadFrame = 0;
+
+function trackPlayhead(): void {
+  const video = previewVideoRef.value;
+  if (video && !video.seeking) playheadMs.value = Math.round(video.currentTime * 1000);
+  playheadFrame = requestAnimationFrame(trackPlayhead);
+}
+
+function stopPlayheadTracking(): void {
+  if (playheadFrame) cancelAnimationFrame(playheadFrame);
+  playheadFrame = 0;
+}
+
+watch(
+  () => isPreviewPlaying.value && hasRangedTextLayers.value,
+  (tracking) => {
+    stopPlayheadTracking();
+    if (tracking) playheadFrame = requestAnimationFrame(trackPlayhead);
+  },
+  { immediate: true },
+);
+
 let resizeObserver: ResizeObserver | null = null;
 
 onMounted(() => {
@@ -87,6 +131,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   resizeObserver?.disconnect();
   resizeObserver = null;
+  stopPlayheadTracking();
 });
 </script>
 
@@ -141,11 +186,11 @@ onBeforeUnmount(() => {
 
         <div v-if="imageAdjustments.vignette" class="preview-vignette-overlay" aria-hidden="true"></div>
 
-        <!-- 文字图层 -->
+        <!-- 文字图层（逐帧文字只在播放头处于显示范围内时绘制） -->
         <template v-if="useText">
           <template v-for="layer in textLayers" :key="layer.id">
             <div
-              v-if="layer.visible && layer.text"
+              v-if="layer.visible && layer.text && !hiddenRangedLayerIds.has(layer.id)"
               class="preview-text interactive-drag"
               :class="{
                 'is-dragging': isDraggingText && activeLayerId === layer.id,

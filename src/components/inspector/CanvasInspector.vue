@@ -2,6 +2,8 @@
 // 检查器 · 画面分栏（原 App.vue R8，L3483–3716）：画面区域裁切、全局画风与变速、全帧画质与色彩精修。
 // 不接收 props、不发出事件，直接读写 @/state 中的模块级状态（唯一数据源）。
 // 是否渲染本分栏（activeInspectorTab === 'canvas'）由 InspectorPanel 决定。
+// 逐帧模式锁定裁切与视频预设（决定帧号与逐帧画面，frame-editor design §2.1）：控件禁用，分组标题右侧显示锁图标；
+// 全帧画质不锁定（逐帧模式中同样作用于未单独调整画质的帧）。
 import { useId } from "vue";
 import {
   Aperture,
@@ -18,6 +20,7 @@ import {
   Flame,
   Focus,
   Gem,
+  Lock,
   Maximize,
   Rabbit,
   Rainbow,
@@ -43,9 +46,8 @@ import {
   type UiIcon,
 } from "@/components/ui";
 import {
-  ADJUSTMENT_PRESETS,
-  VIDEO_FILTERS,
   activeAdjustmentsSummary,
+  ADJUSTMENT_PRESETS,
   applyAdjustmentPreset,
   crop,
   crop16x9,
@@ -56,13 +58,16 @@ import {
   cropSquare,
   currentFilterOption,
   currentVideoFilter,
+  FRAME_LOCK_HINT,
   hasActiveAdjustments,
   imageAdjustments,
+  isFrameModeLocked,
   resetImageAdjustments,
   setVideoFilter,
   showExactCropCoords,
-  useCrop,
   type VideoFilterKey,
+  useCrop,
+  VIDEO_FILTERS,
 } from "@/state";
 
 // 数据中的 emoji 图标（VIDEO_FILTERS[].icon / ADJUSTMENT_PRESETS[].icon）属于界面图标，按 design §8.3 换成 Lucide，不再渲染
@@ -91,42 +96,65 @@ function presetIcon(id: string): UiIcon {
 
 // 原标题与开关同在 <label class="toggle-row"> 内，点击标题即切换裁切：标题渲染为开关的 <label for>
 const cropSwitchId = useId();
+
+/** 逐帧模式锁定项的统一提示（design §2.1“逐帧模式锁定”）。 */
 </script>
 
 <template>
   <div class="inspector-pane">
     <!-- 画面区域裁切（原 L3484–3521） -->
     <UiSection title="画面区域裁切" :icon="Crop" :title-for="cropSwitchId">
+      <template #badge>
+        <span
+          v-if="isFrameModeLocked"
+          v-tooltip="FRAME_LOCK_HINT"
+          class="lock-mark"
+          role="img"
+          :aria-label="FRAME_LOCK_HINT"
+        >
+          <Lock :size="12" :stroke-width="1.75" aria-hidden="true" />
+        </span>
+      </template>
       <template #actions>
         <UiBadge v-if="useCrop" size="sm" class="header-badge">{{ crop.width }} × {{ crop.height }}</UiBadge>
-        <UiSwitch :id="cropSwitchId" v-model="useCrop" size="sm" aria-label="画面区域裁切" />
+        <UiSwitch
+          :id="cropSwitchId"
+          v-model="useCrop"
+          size="sm"
+          :disabled="isFrameModeLocked"
+          aria-label="画面区域裁切"
+        />
       </template>
 
       <template v-if="useCrop">
-        <p class="pane-note">可在左侧画布直接拖拽九宫格选框，或选用常用比例：</p>
+        <p class="pane-note">
+          {{ isFrameModeLocked ? `${FRAME_LOCK_HINT}。` : "可在左侧画布直接拖拽九宫格选框，或选用常用比例：" }}
+        </p>
 
         <div class="crop-presets">
           <div class="crop-button-grid" role="group" aria-label="常用裁切比例">
-            <UiButton size="sm" block @click="cropSquare">
+            <UiButton size="sm" block :disabled="isFrameModeLocked" @click="cropSquare">
               <template #icon><span class="ratio-glyph ratio-glyph--1x1" aria-hidden="true" /></template>
               1:1 方形
             </UiButton>
-            <UiButton size="sm" block @click="crop4x3">
+            <UiButton size="sm" block :disabled="isFrameModeLocked" @click="crop4x3">
               <template #icon><span class="ratio-glyph ratio-glyph--4x3" aria-hidden="true" /></template>
               4:3 经典
             </UiButton>
-            <UiButton size="sm" block @click="crop16x9">
+            <UiButton size="sm" block :disabled="isFrameModeLocked" @click="crop16x9">
               <template #icon><span class="ratio-glyph ratio-glyph--16x9" aria-hidden="true" /></template>
               16:9 横屏
             </UiButton>
-            <UiButton size="sm" block @click="crop9x16">
+            <UiButton size="sm" block :disabled="isFrameModeLocked" @click="crop9x16">
               <template #icon><span class="ratio-glyph ratio-glyph--9x16" aria-hidden="true" /></template>
               9:16 竖屏
             </UiButton>
           </div>
           <div class="crop-button-grid">
-            <UiButton size="sm" block :icon="Focus" @click="cropCenter">居中对齐</UiButton>
-            <UiButton size="sm" block :icon="Maximize" @click="cropReset">铺满原画</UiButton>
+            <UiButton size="sm" block :icon="Focus" :disabled="isFrameModeLocked" @click="cropCenter">居中对齐</UiButton>
+            <UiButton size="sm" block :icon="Maximize" :disabled="isFrameModeLocked" @click="cropReset">
+              铺满原画
+            </UiButton>
           </div>
         </div>
 
@@ -159,6 +187,7 @@ const cropSwitchId = useId();
               :min="0"
               :step="1"
               size="sm"
+              :disabled="isFrameModeLocked"
               aria-label="裁切区域 X 坐标"
             />
             <UiNumberField
@@ -168,6 +197,7 @@ const cropSwitchId = useId();
               :min="0"
               :step="1"
               size="sm"
+              :disabled="isFrameModeLocked"
               aria-label="裁切区域 Y 坐标"
             />
             <UiNumberField
@@ -177,6 +207,7 @@ const cropSwitchId = useId();
               :min="20"
               :step="1"
               size="sm"
+              :disabled="isFrameModeLocked"
               aria-label="裁切宽度 W"
             />
             <UiNumberField
@@ -186,16 +217,30 @@ const cropSwitchId = useId();
               :min="20"
               :step="1"
               size="sm"
+              :disabled="isFrameModeLocked"
               aria-label="裁切高度 H"
             />
           </div>
         </div>
       </template>
-      <p v-else class="pane-note">保持源视频完整构图，开启后可自由框选局部画面。</p>
+      <p v-else class="pane-note">
+        {{ isFrameModeLocked ? `${FRAME_LOCK_HINT}。` : "保持源视频完整构图，开启后可自由框选局部画面。" }}
+      </p>
     </UiSection>
 
     <!-- 全局画风与变速（原 L3523–3544） -->
     <UiSection title="全局画风与变速" :icon="WandSparkles">
+      <template #badge>
+        <span
+          v-if="isFrameModeLocked"
+          v-tooltip="FRAME_LOCK_HINT"
+          class="lock-mark"
+          role="img"
+          :aria-label="FRAME_LOCK_HINT"
+        >
+          <Lock :size="12" :stroke-width="1.75" aria-hidden="true" />
+        </span>
+      </template>
       <template #actions>
         <!-- 原 .filter-current-tag :class="currentVideoFilter"：原色无样式，其余特效高亮 → neutral / accent -->
         <UiBadge size="sm" :tone="currentVideoFilter === 'none' ? 'neutral' : 'accent'" class="header-badge">
@@ -219,6 +264,7 @@ const cropSwitchId = useId();
           class="filter-tile"
           :class="{ 'is-active': currentVideoFilter === f.key }"
           :aria-pressed="currentVideoFilter === f.key"
+          :disabled="isFrameModeLocked"
           @click="setVideoFilter(f.key)"
         >
           <component :is="FILTER_ICONS[f.key]" class="filter-tile__icon" :size="16" :stroke-width="1.75" aria-hidden="true" />
@@ -375,6 +421,27 @@ const cropSwitchId = useId();
   color: var(--text-3);
 }
 
+/* ---------- 逐帧模式锁定标记（分组标题右侧） ---------- */
+
+.lock-mark {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  color: var(--text-3);
+  border-radius: var(--radius-xs);
+  transition:
+    color var(--dur-1) var(--ease-out),
+    background-color var(--dur-1) var(--ease-out);
+}
+
+.lock-mark:hover {
+  color: var(--text-2);
+  background: var(--surface-3);
+}
+
 /* ---------- 标题行徽标：限宽截断，完整内容见悬停提示 ---------- */
 
 .header-badge.header-badge {
@@ -522,14 +589,20 @@ const cropSwitchId = useId();
     box-shadow var(--dur-1) var(--ease-out);
 }
 
-.filter-tile:hover {
+.filter-tile:hover:not(:disabled) {
   color: var(--text-1);
   background: var(--surface-4);
 }
 
-.filter-tile:active {
+.filter-tile:active:not(:disabled) {
   background: var(--surface-5);
   box-shadow: none;
+}
+
+/* 逐帧模式锁定：与控件库禁用样式一致 */
+.filter-tile:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
 }
 
 .filter-tile.filter-tile:focus-visible {
@@ -554,7 +627,7 @@ const cropSwitchId = useId();
   transition: color var(--dur-1) var(--ease-out);
 }
 
-.filter-tile:hover .filter-tile__icon {
+.filter-tile:hover:not(:disabled) .filter-tile__icon {
   color: var(--text-2);
 }
 
