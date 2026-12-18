@@ -159,20 +159,45 @@ pub(crate) fn merge_runs(frames: &[u32]) -> Vec<(u32, u32)> {
     runs
 }
 
-fn between_terms(runs: &[(u32, u32)]) -> String {
+/// Longest flat `+` chain written into one FFmpeg expression. FFmpeg 9.0.2
+/// rejects chains of about 100 terms with a misleading "Cannot allocate
+/// memory" or "Invalid argument" (`enable` fails at 101 terms, `not(…)` and
+/// `select` at 100, `setpts` at 98), so longer sums are nested in groups.
+pub(crate) const MAX_SUM_TERMS: usize = 32;
+
+/// `t1+t2+…`, written as parenthesised groups of at most `MAX_SUM_TERMS`
+/// terms (`(t1+…+t32)+(t33+…)`), nested again when there are more groups.
+pub(crate) fn sum_expr(terms: &[String]) -> String {
+    if terms.len() <= MAX_SUM_TERMS {
+        return terms.join("+");
+    }
+    let groups: Vec<String> = terms
+        .chunks(MAX_SUM_TERMS)
+        .map(|chunk| format!("({})", chunk.join("+")))
+        .collect();
+    sum_expr(&groups)
+}
+
+/// `between(<index>,a,b)` for every run.
+fn between_terms(index: &str, runs: &[(u32, u32)]) -> Vec<String> {
     runs.iter()
-        .map(|(start, end)| format!("between(n,{start},{end})"))
-        .collect::<Vec<_>>()
-        .join("+")
+        .map(|(start, end)| format!("between({index},{start},{end})"))
+        .collect()
+}
+
+/// Unquoted sum that is 1 on frames in `runs` (disjoint, as from
+/// `merge_runs`) and 0 elsewhere; `index` is the frame index expression.
+pub(crate) fn runs_indicator(index: &str, runs: &[(u32, u32)]) -> String {
+    if runs.is_empty() {
+        return "0".to_string();
+    }
+    sum_expr(&between_terms(index, runs))
 }
 
 /// Quoted timeline expression that is true on `runs`, e.g.
 /// `'between(n,3,5)+between(n,9,9)'`. An empty list yields `'0'` (never).
 pub(crate) fn enable_expr(runs: &[(u32, u32)]) -> String {
-    if runs.is_empty() {
-        return "'0'".to_string();
-    }
-    format!("'{}'", between_terms(runs))
+    format!("'{}'", runs_indicator("n", runs))
 }
 
 /// Quoted timeline expression that is false on `runs`, e.g.
@@ -181,7 +206,7 @@ pub(crate) fn not_enable_expr(runs: &[(u32, u32)]) -> String {
     if runs.is_empty() {
         return "'1'".to_string();
     }
-    format!("'not({})'", between_terms(runs))
+    format!("'not({})'", runs_indicator("n", runs))
 }
 
 /// Appends a timeline `enable` option to one filter:
@@ -386,21 +411,33 @@ fn build_timing_chain(
         filters.push(format!("select={}", not_enable_expr(skipped_runs)));
     }
     filters.push(format!("settb=1/{fps}"));
-    let mut shift_terms = String::new();
+    // Holds on consecutive kept frames with the same repeat form one run
+    // (first kept index, last kept index, repeat).
+    let mut runs: Vec<(u32, u32, u32)> = Vec::new();
     let mut tail_repeat = None;
     for hold in holds {
         if hold.kept_index >= last_kept {
             // The last kept frame has no successor to shift: clone it instead.
             tail_repeat = Some(hold.repeat);
-        } else {
-            shift_terms.push_str(&format!(
-                "+gte(N,{})*{}",
-                hold.kept_index + 1,
-                hold.repeat - 1
-            ));
+            continue;
+        }
+        match runs.last_mut() {
+            Some((_, end, repeat)) if *repeat == hold.repeat && *end + 1 == hold.kept_index => {
+                *end = hold.kept_index;
+            }
+            _ => runs.push((hold.kept_index, hold.kept_index, hold.repeat)),
         }
     }
-    filters.push(format!("setpts='(N{shift_terms})*{m}'"));
+    let mut shift_terms = vec!["N".to_string()];
+    shift_terms.extend(runs.iter().map(|&(start, end, repeat)| {
+        if start == end {
+            format!("gte(N,{})*{}", start + 1, repeat - 1)
+        } else {
+            // Σ gte(N,k+1)·(R−1) over k = start..=end, in closed form.
+            format!("clip(N-{start},0,{})*{}", end - start + 1, repeat - 1)
+        }
+    }));
+    filters.push(format!("setpts='({})*{m}'", sum_expr(&shift_terms)));
     filters.push(if m == 1 {
         format!("fps={fps}")
     } else {
@@ -419,8 +456,10 @@ fn build_timing_chain(
 /// `skipped` and `holds` (source frame, total repeat) use source-order indices;
 /// K' is the hold's index after skipping. `setpts` shifts later frames to open
 /// R−1 slots that `fps` fills with copies of the held frame; a hold on the last
-/// kept frame has no successor and is cloned by `tpad`. Holds on skipped frames
-/// are ignored. Returns `None` without skips/holds or when every frame is skipped.
+/// kept frame has no successor and is cloned by `tpad`. Holds on consecutive
+/// kept frames with the same repeat a..=b share one `clip(N-a,0,b-a+1)*(R-1)`
+/// term, and long sums are grouped (`sum_expr`). Holds on skipped frames are
+/// ignored. Returns `None` without skips/holds or when every frame is skipped.
 pub(crate) fn timing_chain(
     fps: u32,
     m: u32,
@@ -754,6 +793,80 @@ mod tests {
             with_enable("unsharp=5:5:1.25:5:5:0.0", "'between(n,1,1)'"),
             "unsharp=5:5:1.25:5:5:0.0:enable='between(n,1,1)'"
         );
+    }
+
+    /// Longest flat `+` chain at any parenthesis depth of `expr`.
+    fn longest_sum_chain(expr: &str) -> usize {
+        let mut chains = vec![1usize];
+        let mut longest = 1;
+        for ch in expr.chars() {
+            match ch {
+                '(' => chains.push(1),
+                ')' => longest = longest.max(chains.pop().expect("balanced")),
+                '+' => *chains.last_mut().expect("balanced") += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(chains.len(), 1, "unbalanced {expr}");
+        longest.max(chains[0])
+    }
+
+    #[test]
+    fn long_sums_are_grouped_below_ffmpegs_nesting_limit() {
+        let terms = |count: usize| (0..count).map(|i| format!("t{i}")).collect::<Vec<_>>();
+        assert_eq!(sum_expr(&terms(3)), "t0+t1+t2");
+        assert_eq!(sum_expr(&terms(MAX_SUM_TERMS)).matches('+').count(), MAX_SUM_TERMS - 1);
+        let grouped = sum_expr(&terms(MAX_SUM_TERMS + 1));
+        assert!(grouped.starts_with("(t0+t1+") && grouped.ends_with(")+(t32)"), "{grouped}");
+        for count in [33, 100, 300, 600, 1199, 40_000] {
+            let expr = sum_expr(&terms(count));
+            assert!(longest_sum_chain(&expr) <= MAX_SUM_TERMS, "{count} terms");
+            assert_eq!(expr.matches('t').count(), count, "every term once");
+        }
+
+        // 300 skip runs (every other frame of 600) and the matching enables.
+        let every_other: Vec<u32> = (0..600).step_by(2).collect();
+        let runs = merge_runs(&every_other);
+        assert_eq!(runs.len(), 300);
+        for expr in [enable_expr(&runs), not_enable_expr(&runs), runs_indicator("floor(n/2)", &runs)] {
+            assert!(longest_sum_chain(&expr) <= MAX_SUM_TERMS);
+            assert_eq!(expr.matches("between(").count(), 300);
+        }
+        let chain = timing_chain(10, 1, 600, &every_other, &[]).unwrap();
+        assert!(longest_sum_chain(&chain) <= MAX_SUM_TERMS, "{chain}");
+
+        // 599 holds with alternating repeats cannot be merged: grouped terms.
+        let holds: Vec<(u32, u32)> = (0..600).map(|frame| (frame, 2 + frame % 2)).collect();
+        let chain = timing_chain(10, 1, 600, &[], &holds).unwrap();
+        assert_eq!(chain.matches("gte(N,").count(), 599);
+        assert!(longest_sum_chain(&chain) <= MAX_SUM_TERMS, "{chain}");
+        assert!(chain.ends_with(",fps=10,tpad=stop_mode=clone:stop=2"), "{chain}");
+    }
+
+    #[test]
+    fn holds_on_consecutive_kept_frames_share_one_term() {
+        // Every frame held ×2: one closed-form term plus the tail clone.
+        let all: Vec<(u32, u32)> = (0..120).map(|frame| (frame, 2)).collect();
+        assert_eq!(
+            timing_chain(10, 1, 120, &[], &all).as_deref(),
+            Some("settb=1/10,setpts='(N+clip(N-0,0,119)*1)*1',fps=10,tpad=stop_mode=clone:stop=1")
+        );
+        // Frames 2–4 ×3 (kept 2–4) and frame 6 ×3 after skipping 5 (kept 5): one
+        // run; frame 7 ×2 (kept 6) has another repeat; frame 9 ×2 (kept 8) is
+        // not next to it (frame 8 = kept 7 is not held).
+        assert_eq!(
+            timing_chain(10, 1, 20, &[5], &[(2, 3), (3, 3), (4, 3), (6, 3), (7, 2), (9, 2)]).as_deref(),
+            Some(
+                "select='not(between(n,5,5))',settb=1/10,\
+                 setpts='(N+clip(N-2,0,4)*2+gte(N,7)*1+gte(N,9)*1)*1',fps=10"
+            )
+        );
+        // The closed form equals the per-hold sum for every output index.
+        let shift = |n: i64, start: i64, end: i64, repeat: i64| (n - start).clamp(0, end - start + 1) * (repeat - 1);
+        for n in 0..30 {
+            let per_hold: i64 = (2..=5).map(|k| if n >= k + 1 { 2 } else { 0 }).sum();
+            assert_eq!(shift(n, 2, 5, 3), per_hold, "N={n}");
+        }
     }
 
     #[test]

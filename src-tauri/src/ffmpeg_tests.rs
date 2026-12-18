@@ -549,6 +549,148 @@ fn per_frame_edits_change_only_their_frames() {
 }
 
 // ---------------------------------------------------------------------------
+// Long edit lists (FFmpeg's expression nesting limit)
+
+/// Two pixels per frame tell which of 300 source frames a frame shows.
+struct IndexedClip {
+    input: PathBuf,
+    /// Read-back luma of the left and right pixel of every source frame.
+    source: Vec<(u8, u8)>,
+}
+
+const INDEXED_FRAMES: usize = 300;
+
+impl IndexedClip {
+    /// 15 s at 20 fps, 64×36: frame i shows `i mod 20` on the left half and
+    /// `i div 20` on the right half, as luma 20 + 10·digit.
+    fn new(clip: &Clip) -> Self {
+        let input = clip.path("indexed.mkv");
+        ffmpeg(&[
+            "-f", "lavfi", "-i",
+            "color=c=black:s=64x36:r=20:d=15,format=yuv420p,geq=lum='20+10*if(lt(X,32),mod(N,20),floor(N/20))':cb=128:cr=128",
+            "-c:v", "ffv1", path_str(&input),
+        ]);
+        let source = Self::pixel_pairs(&input);
+        assert_eq!(source.len(), INDEXED_FRAMES);
+        IndexedClip { input, source }
+    }
+
+    fn pixel_pairs(path: &Path) -> Vec<(u8, u8)> {
+        let left = pixel_track(path, 16, HEIGHT / 2, "gray");
+        let right = pixel_track(path, 48, HEIGHT / 2, "gray");
+        assert_eq!(left.len(), right.len());
+        left.into_iter().zip(right).collect()
+    }
+
+    /// Source frame every frame of `path` shows (pairs are ≥ 11 levels apart).
+    fn shown(&self, path: &Path) -> Vec<u32> {
+        Self::pixel_pairs(path)
+            .into_iter()
+            .map(|(left, right)| {
+                let (index, distance) = self
+                    .source
+                    .iter()
+                    .map(|&(l, r)| u32::from(l.abs_diff(left)) + u32::from(r.abs_diff(right)))
+                    .enumerate()
+                    .min_by_key(|&(_, distance)| distance)
+                    .expect("source frames");
+                assert!(distance <= 6, "pixels ({left}, {right}) match no source frame");
+                index as u32
+            })
+            .collect()
+    }
+
+    fn plan(&self, clip: &Clip, format: &str) -> RenderPlan {
+        RenderPlan {
+            input_path: path_str(&self.input).to_string(),
+            end_secs: 15.0,
+            fps: 20,
+            ..clip.plan(format, None)
+        }
+    }
+}
+
+#[test]
+#[ignore = "runs the FFmpeg sidecar"]
+fn long_edit_lists_stay_within_ffmpegs_expression_limits() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let clip = Clip::new("long-edits");
+    let indexed = IndexedClip::new(&clip);
+    let plan = indexed.plan(&clip, "mp4");
+    let media = probe_media(&indexed.input).unwrap();
+    let set = frame_set(&plan, INDEXED_FRAMES as u32);
+    // FFmpeg 9.0.2 rejects sums of about 100 terms ("Cannot allocate memory"):
+    // 120 skip runs, 120 isolated holds with alternating repeats (plus one run
+    // of 60 holds), 150 invert runs and 75 brightness runs.
+    let skipped: Vec<u32> = (60..300).step_by(2).collect();
+    let holds: Vec<(u32, u32)> = (0..60)
+        .map(|frame| (frame, 2))
+        .chain((61..300).step_by(2).map(|frame| (frame, 2 + (frame / 2) % 2)))
+        .collect();
+    let invert: Vec<u32> = (1..300).step_by(2).collect();
+    let brighter: Vec<u32> = (0..300).step_by(4).collect();
+    let timing = FrameEdits {
+        skipped_frames: skipped.clone(),
+        holds: holds.iter().map(|&(frame, repeat)| FrameHold { frame, repeat }).collect(),
+        ..set.clone()
+    };
+    let overrides: Vec<FrameOverride> = invert
+        .iter()
+        .map(|&frame| FrameOverride { frame, effect: Some("invert".to_string()), ..Default::default() })
+        .chain(brighter.iter().map(|&frame| FrameOverride {
+            frame,
+            adjustments: Some(ImageAdjustments { brightness: Some(40), ..Default::default() }),
+            effect: None,
+        }))
+        .collect();
+    let colour = FrameEdits { overrides: overrides.clone(), ..set.clone() };
+
+    // Skips and holds: exactly the expected frames, in order.
+    let timed = RenderPlan { frame_edits: Some(timing.clone()), ..plan.clone() };
+    validate_render_plan(&timed, &media).unwrap();
+    let output = export(&clip, timed);
+    let sequence = expected_sequence(INDEXED_FRAMES as u32, &skipped, &holds, false);
+    assert_eq!(sequence.len(), 420);
+    assert_eq!(indexed.shown(&output), sequence, "skips and holds");
+
+    // Overrides: inverted, brightened and untouched frames as the presets render them.
+    let coloured = RenderPlan { frame_edits: Some(colour), ..plan.clone() };
+    validate_render_plan(&coloured, &media).unwrap();
+    let frames = export_frames(&coloured);
+    let base = export_frames(&plan);
+    let inverted = export_frames(&RenderPlan { video_filter: Some("invert".to_string()), ..plan.clone() });
+    let bright = export_frames(&RenderPlan {
+        image_adjustments: Some(ImageAdjustments { brightness: Some(40), ..Default::default() }),
+        ..plan.clone()
+    });
+    assert_eq!(frames.len(), INDEXED_FRAMES);
+    for (k, frame) in frames.iter().enumerate() {
+        let expected = if k % 2 == 1 {
+            &inverted[k]
+        } else if k % 4 == 0 {
+            &bright[k]
+        } else {
+            &base[k]
+        };
+        assert!(frame == expected, "frame {k}");
+    }
+
+    // Everything at once, through the export and the single-frame preview.
+    let all = RenderPlan {
+        frame_edits: Some(FrameEdits { overrides, ..timing }),
+        ..plan.clone()
+    };
+    validate_render_plan(&all, &media).unwrap();
+    assert_eq!(counted_frames(&export(&clip, all.clone())), 420);
+    for frame in [0, 297, 299] {
+        frames::run_frame_preview(&clip.state, all.clone(), frame, Some(&clip.root()))
+            .unwrap_or_else(|error| panic!("preview of frame {frame}: {} {}", error.code, error.message));
+    }
+}
+
+// ---------------------------------------------------------------------------
 // drawtext escaping
 
 #[test]
