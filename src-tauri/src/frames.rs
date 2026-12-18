@@ -3,11 +3,15 @@
 //! Temp layout, one root per running app instance:
 //!
 //! ```text
-//! {temp_dir}/meme-studio/instances/{pid}-{start_nanos}/
-//! ├── .lock                 exclusive lock held for the whole process lifetime
-//! ├── frames/{task_id}/     frame_00000.jpg … (extract_frames; removed by release_frames)
-//! └── graphs/{task_id}.txt  filter graphs passed with -/filter_complex (removed after FFmpeg exits)
+//! {temp_dir}/meme-studio-{uid}/instances/{pid}-{start_nanos}/    (Windows: meme-studio/)
+//! ├── .lock                       exclusive lock held for the whole process lifetime
+//! ├── frames/{task_id}/           frame_00000.jpg … (extract_frames; removed by release_frames)
+//! └── graphs/{task_id}.txt        filter graphs passed with -/filter_complex (removed after FFmpeg exits)
 //! ```
+//!
+//! On Unix every level is created with mode 0700 and the per-user base must be
+//! a real directory of this user that nobody else can enter (`/tmp` is shared
+//! on Linux), so other users can neither read frames nor plant symlinks.
 //!
 //! The root is created on first use and removed on `RunEvent::Exit`. At startup
 //! `sweep_stale_instances` removes the roots of instances that are no longer
@@ -40,6 +44,9 @@ use crate::{
     BASE64,
 };
 
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
 pub(crate) const FRAMES_DIR: &str = "frames";
 pub(crate) const GRAPHS_DIR: &str = "graphs";
 const LOCK_FILE: &str = ".lock";
@@ -56,9 +63,93 @@ const PREVIEW_TIMEOUT: Duration = Duration::from_secs(30);
 // ---------------------------------------------------------------------------
 // Instance root, lock and sweep
 
-/// `{temp_dir}/meme-studio/instances`: the only directory the sweep ever looks into.
-fn instances_dir() -> PathBuf {
-    env::temp_dir().join("meme-studio").join("instances")
+/// Creates one directory level, private to this user on Unix (mode 0700).
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(path)
+}
+
+/// `create_private_dir` that accepts an existing directory.
+fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    match create_private_dir(path) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+        result => result,
+    }
+}
+
+/// Uid this process creates files with: the owner of a fresh probe directory.
+#[cfg(unix)]
+fn current_uid(temp: &Path) -> io::Result<u32> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let probe = temp.join(format!(
+        ".meme-studio-probe-{}-{}-{}",
+        std::process::id(),
+        now_nanos(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    create_private_dir(&probe)?;
+    let uid = fs::symlink_metadata(&probe).map(|metadata| metadata.uid());
+    let _ = fs::remove_dir(&probe);
+    uid
+}
+
+/// A real directory (not a symlink) owned by `uid` that no other user can access.
+#[cfg(unix)]
+fn is_private_dir(path: &Path, uid: u32) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.is_dir() && metadata.uid() == uid && metadata.mode() & 0o077 == 0)
+}
+
+/// Per-user base directory under `temp`: `meme-studio-{uid}` (mode 0700). When
+/// that path exists but is not a private directory of this user (another user
+/// created it in a shared `/tmp`, it is a symlink, or others can write it), a
+/// fresh `meme-studio-{uid}-{pid}-{nanos}` is used instead.
+#[cfg(unix)]
+fn private_base_in(temp: &Path) -> io::Result<PathBuf> {
+    let uid = current_uid(temp)?;
+    let preferred = temp.join(format!("meme-studio-{uid}"));
+    match create_private_dir(&preferred) {
+        Ok(()) => return Ok(preferred),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    if is_private_dir(&preferred, uid) {
+        return Ok(preferred);
+    }
+    eprintln!(
+        "[meme-studio] {} is not a private directory of this user; using a fresh one",
+        preferred.display()
+    );
+    for attempt in 0..16u128 {
+        let fresh = temp.join(format!("meme-studio-{uid}-{}-{}", std::process::id(), now_nanos() + attempt));
+        match create_private_dir(&fresh) {
+            Ok(()) => return Ok(fresh),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "no private temp directory is available"))
+}
+
+/// Per-user base directory under `temp`: `%TEMP%` is already private per user.
+#[cfg(not(unix))]
+fn private_base_in(temp: &Path) -> io::Result<PathBuf> {
+    let base = temp.join("meme-studio");
+    fs::create_dir_all(&base)?;
+    Ok(base)
+}
+
+/// `{per-user base}/instances`: the only directory the sweep ever looks into.
+/// The base is resolved once per process.
+fn instances_dir() -> io::Result<PathBuf> {
+    static BASE: Mutex<Option<PathBuf>> = Mutex::new(None);
+    let mut base = BASE.lock().unwrap_or_else(PoisonError::into_inner);
+    if base.is_none() {
+        *base = Some(private_base_in(&env::temp_dir())?);
+    }
+    Ok(base.as_ref().expect("resolved base").join("instances"))
 }
 
 struct Instance {
@@ -87,11 +178,12 @@ fn now_nanos() -> u128 {
         .unwrap_or_default()
 }
 
-/// Creates `{instances}/{pid}-{start_nanos}/` with an exclusively locked `.lock`.
+/// Creates `{instances}/{pid}-{start_nanos}/` (mode 0700 on Unix) with an
+/// exclusively locked `.lock`. `instances`' parent must exist.
 fn create_instance_root_in(instances: &Path) -> io::Result<Instance> {
-    fs::create_dir_all(instances)?;
+    ensure_private_dir(instances)?;
     let root = instances.join(format!("{}-{}", std::process::id(), now_nanos()));
-    fs::create_dir(&root)?;
+    create_private_dir(&root)?;
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
@@ -123,7 +215,8 @@ pub(crate) fn instance_root() -> CommandResult<PathBuf> {
         }
         InstanceState::Uninit => {}
     }
-    let instance = create_instance_root_in(&instances_dir())
+    let instance = instances_dir()
+        .and_then(|instances| create_instance_root_in(&instances))
         .map_err(|error| app_error("TEMP_DIR_UNAVAILABLE", format!("无法创建临时目录：{error}")))?;
     let root = instance.root.clone();
     *state = InstanceState::Ready(instance);
@@ -156,7 +249,7 @@ pub(crate) fn cleanup_instance_root() {
 /// instances that are no longer running. Returns how many were removed.
 pub(crate) fn sweep_stale_instances() -> io::Result<usize> {
     let own = current_instance_root();
-    sweep_instances_in(&instances_dir(), own.as_deref(), SystemTime::now())
+    sweep_instances_in(&instances_dir()?, own.as_deref(), SystemTime::now())
 }
 
 /// Names this module gives instance roots: `{pid}-{nanos}`.
@@ -930,6 +1023,46 @@ mod tests {
         assert!(TaskReservation::acquire(&state, "frames-dup").is_ok());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn temp_base_is_a_private_directory_of_this_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::symlink_metadata(path).unwrap().mode() & 0o777;
+        let temp = scratch("base");
+        let uid = fs::metadata(temp.path()).unwrap().uid();
+        let base = private_base_in(temp.path()).unwrap();
+        assert_eq!(base, temp.path().join(format!("meme-studio-{uid}")));
+        assert_eq!(mode(&base), 0o700);
+        assert_eq!(private_base_in(temp.path()).unwrap(), base, "reused while private");
+        let entries = || fs::read_dir(temp.path()).unwrap().count();
+        assert_eq!(entries(), 1, "the uid probe is removed");
+
+        // Every level below is private as well.
+        let instance = create_instance_root_in(&base.join("instances")).unwrap();
+        assert_eq!(mode(&base.join("instances")), 0o700);
+        assert_eq!(mode(&instance.root), 0o700);
+        drop(instance);
+
+        // A base other users can enter (left by someone else in a shared /tmp,
+        // or loosened) is never used: a fresh private one is.
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o755)).unwrap();
+        let fresh = private_base_in(temp.path()).unwrap();
+        assert_ne!(fresh, base);
+        let name = fresh.file_name().unwrap().to_str().unwrap().to_string();
+        assert!(name.starts_with(&format!("meme-studio-{uid}-")), "{name}");
+        assert_eq!(mode(&fresh), 0o700);
+
+        // Neither is a symlink planted under the expected name.
+        let other = scratch("base-link");
+        let target = other.path().join("target");
+        create_private_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, other.path().join(format!("meme-studio-{uid}"))).unwrap();
+        let fresh = private_base_in(other.path()).unwrap();
+        assert!(fs::symlink_metadata(&fresh).unwrap().is_dir());
+        assert_ne!(fresh, other.path().join(format!("meme-studio-{uid}")));
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0, "nothing is created through the link");
+    }
+
     #[test]
     fn guard_removes_dirs_and_files_unless_kept() {
         let scratch = scratch("guard");
@@ -1038,7 +1171,7 @@ mod tests {
     fn global_instance_root_lifecycle() {
         let root = instance_root().unwrap();
         assert_eq!(instance_root().unwrap(), root, "created once");
-        assert_eq!(root.parent().unwrap(), instances_dir().as_path());
+        assert_eq!(root.parent().unwrap(), instances_dir().unwrap().as_path());
         assert_eq!(current_instance_root().as_deref(), Some(root.as_path()));
         let other = File::open(root.join(LOCK_FILE)).unwrap();
         assert!(matches!(other.try_lock(), Err(TryLockError::WouldBlock)));
