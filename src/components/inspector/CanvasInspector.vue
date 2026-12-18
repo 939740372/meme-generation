@@ -2,6 +2,7 @@
 // 检查器 · 画面分栏（原 App.vue R8，L3483–3716）：画面区域裁切、全局画风与变速、全帧画质与色彩精修。
 // 不接收 props、不发出事件，直接读写 @/state 中的模块级状态（唯一数据源）。
 // 是否渲染本分栏（activeInspectorTab === 'canvas'）由 InspectorPanel 决定。
+import { useId } from "vue";
 import {
   Aperture,
   Ban,
@@ -87,15 +88,18 @@ const PRESET_ICONS: Record<string, UiIcon> = {
 function presetIcon(id: string): UiIcon {
   return PRESET_ICONS[id] ?? WandSparkles;
 }
+
+// 原标题与开关同在 <label class="toggle-row"> 内，点击标题即切换裁切：标题渲染为开关的 <label for>
+const cropSwitchId = useId();
 </script>
 
 <template>
   <div class="inspector-pane">
     <!-- 画面区域裁切（原 L3484–3521） -->
-    <UiSection title="画面区域裁切" :icon="Crop">
+    <UiSection title="画面区域裁切" :icon="Crop" :title-for="cropSwitchId">
       <template #actions>
         <UiBadge v-if="useCrop" size="sm" class="header-badge">{{ crop.width }} × {{ crop.height }}</UiBadge>
-        <UiSwitch v-model="useCrop" size="sm" aria-label="画面区域裁切" />
+        <UiSwitch :id="cropSwitchId" v-model="useCrop" size="sm" aria-label="画面区域裁切" />
       </template>
 
       <template v-if="useCrop">

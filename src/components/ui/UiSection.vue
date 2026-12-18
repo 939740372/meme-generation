@@ -9,11 +9,20 @@ const props = withDefaults(
     description?: string;
     /** 可折叠（标题行变为按钮，左侧显示箭头）。 */
     collapsible?: boolean;
+    /** 非折叠时把标题渲染为该 id 控件的 <label>（如头部的总开关 UiSwitch），点击标题即切换该控件。 */
+    titleFor?: string;
     /** v-model:open；不绑定时组件自行维护展开状态（初始为 defaultOpen）。 */
     open?: boolean;
     defaultOpen?: boolean;
   }>(),
-  { icon: undefined, description: undefined, collapsible: false, open: undefined, defaultOpen: true },
+  {
+    icon: undefined,
+    description: undefined,
+    collapsible: false,
+    titleFor: undefined,
+    open: undefined,
+    defaultOpen: true,
+  },
 );
 
 const emit = defineEmits<{ "update:open": [value: boolean] }>();
@@ -59,7 +68,10 @@ function toggle(): void {
       </button>
       <div v-else class="ui-section__heading">
         <component :is="icon" v-if="icon" class="ui-section__icon" :size="14" :stroke-width="1.75" />
-        <h3 :id="titleId" class="ui-section__title">{{ title }}</h3>
+        <h3 :id="titleId" class="ui-section__title">
+          <label v-if="titleFor" :for="titleFor" class="ui-section__title-label">{{ title }}</label>
+          <template v-else>{{ title }}</template>
+        </h3>
         <slot name="badge" />
       </div>
       <div v-if="$slots.actions" class="ui-section__actions"><slot name="actions" /></div>
@@ -156,6 +168,12 @@ function toggle(): void {
   color: inherit;
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+
+.ui-section__title-label {
+  cursor: default;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .ui-section__actions {

@@ -69,13 +69,18 @@ const engineDescription = computed(() =>
         <span class="section-meta">{{ formatHint }}</span>
       </template>
 
-      <!-- 选中项再次点击不再触发（原为重复调用 setExportFormat，仅会把路径框里的扩展名重新规范化；导出时 buildRenderPlan 仍会规范化） -->
+      <!--
+        原每次点击格式胶囊都调用 setExportFormat（含已选中项），会把路径框里的扩展名重新规范化。
+        UiSegmented 点击已选中项不发出 update，故另以 @click（透传到根元素，在选项处理之后冒泡触发）补调一次；
+        setExportFormat 幂等，切换到新格式时重复调用无副作用。
+      -->
       <UiSegmented
         :model-value="exportFormat"
         :options="formatOptions"
         block
         aria-label="导出格式"
         @update:model-value="setExportFormat"
+        @click="setExportFormat(exportFormat)"
       />
     </UiSection>
 

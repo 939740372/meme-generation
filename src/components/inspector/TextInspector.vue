@@ -75,6 +75,8 @@ const ROTATION_PRESETS = [
 const uid = useId();
 const rotationId = `${uid}-rotation`;
 const arcId = `${uid}-arc`;
+/** 原标题与开关同在 <label class="toggle-row"> 内，点击标题即切换文字叠加：标题渲染为开关的 <label for>。 */
+const textSwitchId = `${uid}-use-text`;
 
 /**
  * 台词内容：原为单行 <input type="text">。这里用两行文本框只是为了长台词能折行显示，
@@ -112,9 +114,9 @@ function formatPercent(value: number): string {
 <template>
   <div class="inspector-pane">
     <!-- 文字字幕叠加：总开关 + 模板入口 + 未开启提示（原 L3720–3739） -->
-    <UiSection title="文字字幕叠加" :icon="Type">
+    <UiSection title="文字字幕叠加" :icon="Type" :title-for="textSwitchId">
       <template #actions>
-        <UiSwitch v-model="useText" size="sm" aria-label="启用文字字幕叠加" />
+        <UiSwitch :id="textSwitchId" v-model="useText" size="sm" aria-label="启用文字字幕叠加" />
       </template>
 
       <div class="button-pair">
