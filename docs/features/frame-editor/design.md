@@ -25,12 +25,14 @@
   | 导出 | 全部阶段 |
 
 - **逐帧能力用 FFmpeg timeline `enable` 实现**：使用 `between(n,a,b)` 表达式，单次编码，不拆图片序列。
+  - 求和表达式每 32 项分组加括号：FFmpeg 9.0.2 遇到约 100 项平铺的 `+` 链即报错（见 §4.5）；
+  - 逐帧画质/特效在旁路分支上渲染，再用 `interleave` + `select` 换入，未修改的帧与无逐帧修改时逐位一致（见 §4.5）。
 - **帧号固定为基础链输出的源顺序帧号 n**：
   - 与抽帧文件编号一一对应；
   - 倒放移到叠加与时序之后，因此帧号与倒放、总帧数无关；
   - 界面按输出顺序展示胶片条（倒放时反向展示），内部始终用源顺序帧号。
 - **前端编辑锚定源时间（毫秒）**：构建 RenderPlan 时换算为帧号，修改帧率或截取范围后编辑仍附着在同一画面。
-- **帧集签名**：Rust 抽帧时返回帧集签名（源文件大小 + 修改时间 + 起止 + 帧率 + 速度类型）。
+- **帧集签名**：Rust 抽帧时返回帧集签名（源文件大小 + 修改时间 + 起止 + 帧率 + 速度类型 + 真实帧数，格式见 §4.4）。
   - 带逐帧修改的导出必须携带与当前参数一致的签名和帧数；
   - 不一致时 Rust 拒绝（`FRAME_EDITS_STALE`），前端在导出前自动重新抽帧校准。
 - **顺带修复会直接破坏逐帧功能的既有缺陷**（均已用 sidecar FFmpeg 9.0.2 实测，见 research.md 与 §9）：
@@ -79,7 +81,7 @@
 ### 4.1 前端类型（`src/lib/desktop.ts`）
 
 ~~~ts
-export interface FrameRange { start: number; end: number }      // 源顺序帧号，闭区间
+export interface FrameRange { start: number; end: number }      // 源顺序帧号，闭区间；仅在 RenderPlan 带 frameEdits 时有效
 export interface FrameSpan { startMs: number; endMs: number }   // 源视频时间（毫秒），闭区间；仅前端
 // TextOverlay 新增：frameRange?: FrameRange | null（发给 Rust）；frameSpan?: FrameSpan | null（前端锚点，Rust 忽略）
 export type FrameEffect = "grayscale" | "invert" | "vintage" | "contrast";
@@ -102,6 +104,11 @@ export interface FrameSetResult {
 export interface FramesProgress { taskId: string; progress: number; message: string }
 ~~~
 
+契约：
+- `frameRange` 依赖帧集：只有 RenderPlan 带 `frameEdits` 时才生效。任一启用的文字图层带 `frameRange` 而计划没有 `frameEdits` 时，`render_gif` 与 `render_frame_preview` 返回 `INVALID_FRAME_EDITS`。前端只在逐帧模式（已有帧集）下发送 `frameRange`。
+- `frameRange` 被裁剪到 `[0, N−1]`；覆盖全部帧的范围等同于没有范围（不生成 `enable`）。
+- `frameEdits.frameCount` 必须是抽帧返回的 `frameCount`：签名包含帧数，帧数不同即 `FRAME_EDITS_STALE`。
+
 ### 4.2 采样帧率与换算（`src/lib/frameMath.ts`，Rust 用同一公式）
 
 - `sampleFps(fps, videoFilter)`：帧在源视频中的采样率。`fast2x` → `fps / 2`；其余 → `fps`。
@@ -109,6 +116,8 @@ export interface FramesProgress { taskId: string; progress: number; message: str
 - `sourceMs(k) = round((startSecs + k / sampleFps) * 1000)`。
 - `frameIndex(ms) = round((ms / 1000 − startSecs) * sampleFps)`。
 - 预计帧数 `estimateFrameCount = max(1, round((endSecs − startSecs) * sampleFps))`：仅用于“是否超过 600 帧”的前置判断，导出以抽帧真实帧数为准。
+  - 真实帧数可能比预计多 1 帧（最后一个源帧会延续到 `endSecs` 之后，如 0.5–1.54 s @ 10fps、20fps 源：预计 10，实际 11）。抽帧前用预计帧数判断，抽帧后再按真实帧数判断 600 帧上限。
+  - 无帧集时，单帧精确渲染的帧号上限为 `⌈(endSecs − startSecs + 1/源帧率) × sampleFps⌉ + 1`（源帧率未知时为预计帧数 + 2）；帧号超过真实末帧时 FFmpeg 选不到帧，返回 `FRAME_OUT_OF_RANGE`。
 - 文字 `frameSpan → frameRange`：
   - `start = ceil((startMs/1000 − startSecs)·sampleFps − 1e-6)`；
   - `end = floor((endMs/1000 − startSecs)·sampleFps + 1e-6)`；
@@ -169,29 +178,41 @@ RenderPlan { …, #[serde(default)] frame_edits: Option<FrameEdits> }
 // ImageAdjustments 增加 Hash 派生，用于按相同参数分组覆盖帧
 ~~~
 
+帧集签名：`v2:{文件字节数}:{mtime_ms}:{start_ms}:{end_ms}:{fps}:{速度类型}:{帧数}`。速度类型为 `fast2x` / `slow05x` / `normal`（倒放与颜色预设不改变帧集）。抽帧用实际写出的帧数签名；导出校验用 `frameEdits.frameCount` 重新计算，与 `frameEdits.signature` 比对。
+
 ### 4.5 规范滤镜顺序（导出）
 
 ~~~text
 [0:v] crop? , scale=W:{-1|-2}:flags=lanczos , [fast2x: setpts=0.5*PTS ,] fps=F , 颜色预设? , [slow05x: setpts=2.0*PTS]   ← 基础链（抽帧同此）
-    , 全局画质各滤镜[:enable='not(覆盖帧集合)'] , 每组覆盖画质各滤镜[:enable='between(n,a,b)+…']   ← 画质
-    , 单帧特效[:enable=…]                                                             ← 特效（叠加语义）
+    , 全局画质各滤镜                                                                   ← 画质（无逐帧画质/特效时）
+    , split[pf_main][pf_side];[pf_main]全局画质[pf_global];                            ← 画质 + 特效（有逐帧画质/特效时）
+      [pf_side]scale,全局画质:enable=仅有特效的帧,每组覆盖画质:enable=组内帧,单帧特效:enable=特效帧,scale[pf_edit];
+      [pf_global][pf_edit]interleave,select='eq(mod(n,2),修改帧(floor(n/2)))',settb=1/F,setpts=N*M,fps=F/M
     , drawtext[:enable=…] / 高级文字 pad 的 overlay[:enable=…]（逐字 overlay 全部带 enable）   ← 文字
     , 贴纸 overlay                                                                    ← 贴纸
-    , select='not(between(n,a,b)+…)' , settb=1/F , setpts='(N+gte(N,K1+1)*(R1-1)+…)*M' , fps=F/M , tpad=stop_mode=clone:stop=R_last-1   ← 帧时序（仅有删除/定格时）
+    , select='not(between(n,a,b)+…)' , settb=1/F , setpts='(N+gte(N,K1+1)*(R1-1)+clip(N-a,0,b-a+1)*(R-1)+…)*M' , fps=F/M , tpad=stop_mode=clone:stop=R_last-1   ← 帧时序（仅有删除/定格时）
+    , fps=F/2                                                                         ← 仅 slow05x 且无时序链
     , reverse                                                                         ← 仅倒放预设
     , GIF：split[g][p];[p]tpad=stop=1:stop_mode=add:color=black,palettegen=stats_mode=diff[pl];[g][pl]paletteuse=dither=D
       WebP：null ； AVIF/MP4：format=yuv420p
 ~~~
 
 说明：
-- 无逐帧修改、且预设不是 `fast2x`/`reverse` 时，滤镜图与现状逐字节一致。调色板尾部修复与 drawtext 转义修复属于全局改动，测试同步更新。
+- 无逐帧修改时，滤镜图只因 implementation.md §3.3 列出的全局修复而与现状不同：`fast2x` 采样位置、`reverse` 位置、`slow05x` 末尾的 `fps=F/2`、GIF 调色板尾部、drawtext 转义、高级文字 pad 时长；其余逐字节一致。
+- 求和表达式（`enable`、`select`、`setpts` 与旁路 `select` 中的 `between(…)+…`、`gte(…)*…+…`）每 32 项分组加括号并逐层嵌套：FFmpeg 9.0.2 在平铺约 100 项时报 “Cannot allocate memory”（`enable` 101 项、`select`/`not()` 100 项、`setpts` 98 项即失败）。删除后序号连续、倍数相同的定格合并为一项 `clip(N-a,0,b-a+1)*(R-1)`。
+- 逐帧画质/特效走旁路分支：
+  - 原因：FFmpeg 的像素格式协商作用于整条链，内联的逐帧滤镜会改变所有帧的格式转换（复古 `colorchannelmixer` 只支持 RGB，使整段 MP4 经 yuv420p→rgb24→yuv420p；`eq`/`hue`/`unsharp` 只支持 YUV，缩放后的 GIF 每帧最多差约 100 级）；内联的全局暗角在被覆盖帧上跳过后，其后所有帧的抖动噪声也会错位。
+  - 主路径与无逐帧修改时完全相同；旁路两侧的 `scale` 让旁路滤镜自行协商格式；`split`、`interleave`、`select` 接受任意格式。未修改的帧与无逐帧修改时逐位一致（GIF 调色板前、MP4、WebP，含文字与贴纸，已用 sidecar 矩阵测试验证）。
+  - `interleave` 对同一时间戳先输出主路径帧，`select` 在修改帧上取旁路帧、其余取主路径帧。`interleave` 把时间基改为微秒、丢失帧率，且流结束时间等于最后一帧时间戳（单独的 `fps` 会丢掉最后一帧），所以用 `settb=1/F,setpts=N*M,fps=F/M` 重建时间戳与帧率（slow05x 时 `M=2`）。
+  - 覆盖帧只用覆盖参数（不叠加全局画质）；只有特效的帧在旁路上先应用全局画质再叠加特效；全部参数为 0 的覆盖帧只是去掉全局画质。
+- 时序链的帧号含义：
 - 时序链的帧号含义：
   - `K` 为删除后的新序号：`K' = K − |{跳过帧 < K}|`；
   - `M = 2`（slow05x）否则 `1`；
   - `settb=1/F` 使 `setpts` 不受上游 overlay 改变时间基的影响；
   - 最后一个保留帧的定格用 `tpad`，其余用 `setpts` 平移 + `fps` 补帧。
 - 颜色预设（黑白/高反差/复古/反色）仍在画质之前，与现状一致。
-- 高级文字 pad 时长公式不变（叠加仍在倒放与时序之前）。
+- 高级文字 pad 时长 = 片段时长（slow05x 加倍）+ 60 s。基础链可能在片段时长之后再输出一帧（最后一个源帧延续到 `endSecs` 之后，且时长按两位小数向下取整）；`overlay=…:eof_action=pass` 让输出逐帧跟随主流，pad 更长也不会增加帧，但 pad 提前结束会让末帧丢失文字（如 0–1.003 s @ 15fps 的第 16 帧）。
 - 单帧精确渲染链：基础链 → 画质 → 特效 → 文字 → 贴纸 → `select='eq(n,K)'`。不含时序、倒放与 GIF 调色板量化，界面标注“FFmpeg 渲染（未量化）”。
 
 ### 4.6 单帧特效映射
@@ -207,23 +228,33 @@ RenderPlan { …, #[serde(default)] frame_edits: Option<FrameEdits> }
 
 | 名称 | 方向 | 输入 | 输出/事件 | 错误 |
 | --- | --- | --- | --- | --- |
-| `extract_frames`（async） | 前端→Rust | `plan: RenderPlan`、`taskId: string`（`[A-Za-z0-9_-]{1,64}`） | `FrameSetResult`；过程中发 `frames_progress {taskId, progress, message}` | `INVALID_TASK_ID`、`INPUT_NOT_FOUND`、`TOO_MANY_FRAMES`、`FFMPEG_UNAVAILABLE`、`FFMPEG_FAILED`、`CANCELLED`、`NO_FRAMES` |
-| `cancel_render`（既有） | 前端→Rust | `taskId` | — | 既有 |
+| `extract_frames`（async） | 前端→Rust | `plan: RenderPlan`、`taskId: string`（`[A-Za-z0-9_-]{1,64}`，每次抽帧用新的 taskId） | `FrameSetResult`；过程中发 `frames_progress {taskId, progress, message}` | `INVALID_TASK_ID`（格式非法或正在使用）、`INPUT_NOT_FOUND`、`INVALID_TIME_RANGE`、`TOO_MANY_FRAMES`、`TEMP_DIR_UNAVAILABLE`、`FFMPEG_UNAVAILABLE`、`FFMPEG_FAILED`、`CANCELLED`、`NO_FRAMES` |
+| `cancel_render`（既有） | 前端→Rust | `taskId` | — | 既有（`TASK_NOT_FOUND`，见下方抽帧取消语义） |
 | `release_frames`（async） | 前端→Rust | `dir` | `()` | `INVALID_FRAMES_DIR`（不在本实例受管 frames 目录内） |
-| `render_frame_preview`（async） | 前端→Rust | `plan`、`frameIndex` | `data:image/png;base64,…` | `FRAME_OUT_OF_RANGE`、`FFMPEG_FAILED`、`TIMEOUT`（30s） |
+| `render_frame_preview`（async） | 前端→Rust | `plan`、`frameIndex` | `data:image/png;base64,…` | `FRAME_OUT_OF_RANGE`、`FFMPEG_FAILED`、`TIMEOUT`（30s），以及与 `render_gif` 相同的计划校验错误（含 `INVALID_FRAME_EDITS`、`FRAME_EDITS_STALE`） |
 | `render_gif`（扩展） | 前端→Rust | plan（含 `frameEdits`、`textLayers[].frameRange`） | 既有 `render_*` 事件 | 新增 `INVALID_FRAME_EDITS`、`ALL_FRAMES_SKIPPED`、`FRAME_EDITS_STALE` |
 
-- 抽帧输出：`{instanceRoot}/frames/{taskId}/frame_%05d.jpg`，使用 `-fps_mode passthrough -start_number 0 -q:v 2`，文件序号 = 帧号。
+- 抽帧输出：`{instanceRoot}/frames/{taskId}-{seq}/frame_%05d.jpg`，使用 `-fps_mode passthrough -start_number 0 -q:v 2`，文件序号 = 帧号。
+  - 每次抽帧新建目录（`seq` 进程内唯一），从不删除已有目录：同一 taskId 再次抽帧、或仅大小写不同的 taskId（macOS/Windows 文件系统不区分大小写）都不会破坏仍在使用的帧集；
+  - 路径中的 `%` 写作 `%%`（image2 把输出路径中的每个 `%` 当作格式指令）。
+- 抽帧取消语义（`cancel_render(taskId)`）：
+  - 抽帧已登记该 taskId：取消生效，命令返回 `CANCELLED` 并删除帧目录；FFmpeg 已结束但命令尚未返回时同样生效；
+  - 命令尚未登记该 taskId（`extract_frames` 刚发出）：`cancel_render` 返回 `TASK_NOT_FOUND`，但取消会保留 10 秒（最多 64 个），随后到达的抽帧直接返回 `CANCELLED`，不启动 FFmpeg；
+  - 命令已返回：取消无效（返回 `TASK_NOT_FOUND`），前端须自行 `release_frames` 不再需要的结果。
+- 退出（`RunEvent::Exit`）：先禁止新的 FFmpeg 进程与抽帧，标记所有待启动的抽帧为取消，杀死并回收所有 FFmpeg 进程，删除仍在登记中的导出的输出文件，然后删除实例根目录。
 - `render_gif` 有 `frameEdits` 时：
-  - 重新计算签名，与 `frameEdits.signature` 比对；
+  - 用 `frameEdits.frameCount` 重新计算签名（含帧数），与 `frameEdits.signature` 比对；
   - 校验帧号 < `frameCount`、无重复、跳过与定格不冲突、至少保留 1 帧、`repeat ∈ [2,60]`、输出总帧数 ≤ 3600、文字图层 ≤ 16。
 
 ## 6. 安全和权限
 
 - 所有 FFmpeg 参数为结构化 `Vec<String>`；滤镜图中的数字由 Rust 整数生成，用户文字经修正后的 `escape_drawtext` 转义（`expansion=none` + 选项级转义 + 图级引号）。
-- 受管根目录：`std::env::temp_dir()/meme-studio/instances/{pid}-{startNanos}/`，内含：
+- 受管根目录：`{按用户私有的基目录}/instances/{pid}-{startNanos}/`，内含：
   - `.lock`：本实例持有排他锁（`std::fs::File::lock`）；
-  - `frames/{taskId}/`、`graphs/{taskId}.txt`。
+  - `frames/{taskId}-{seq}/`、`graphs/{taskId}.txt`。
+- 按用户私有的基目录：
+  - Unix：`std::env::temp_dir()/meme-studio-{uid}`，权限 0700；只有当它是本用户拥有、他人无任何权限的真实目录（非符号链接）时才使用，否则（Linux 共享 `/tmp` 中被他人抢先创建、权限被放宽或是符号链接）改用新建的 `meme-studio-{uid}-{pid}-{nanos}`；其下各级目录均以 0700 创建。uid 取自新建探测目录的属主，不新增依赖；
+  - Windows：`%TEMP%\meme-studio`（`%TEMP%` 本身按用户隔离）。
 - 启动清理：对其他实例目录尝试 `try_lock`，成功（原实例已退出）则删除；失败（仍在运行）则跳过。
 - `release_frames` 先 `canonicalize` 再校验位于本实例 `frames/` 之下，防止路径穿越删除任意目录。
 - taskId 白名单字符，避免拼接出目录穿越。
