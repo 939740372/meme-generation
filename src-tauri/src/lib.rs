@@ -637,6 +637,9 @@ fn validate_image_adjustments(adj: &ImageAdjustments) -> CommandResult<()> {
     Ok(())
 }
 
+/// Maximum number of visible text layers per export (frontend uses the same limit).
+const MAX_TEXT_LAYERS: usize = 16;
+
 fn validate_render_plan(plan: &RenderPlan, media: &MediaInfo) -> CommandResult<()> {
     if !plan.start_secs.is_finite()
         || !plan.end_secs.is_finite()
@@ -671,8 +674,11 @@ fn validate_render_plan(plan: &RenderPlan, media: &MediaInfo) -> CommandResult<(
     }
 
     let active_layers = plan.active_text_layers();
-    if active_layers.len() > 6 {
-        return Err(app_error("INVALID_TEXT_LAYERS", "文字图层最多支持 6 个。"));
+    if active_layers.len() > MAX_TEXT_LAYERS {
+        return Err(app_error(
+            "INVALID_TEXT_LAYERS",
+            format!("文字图层最多支持 {} 个。", MAX_TEXT_LAYERS),
+        ));
     }
     for text in &active_layers {
         if text.text.trim().is_empty() {
@@ -848,16 +854,26 @@ fn format_secs(value: f64) -> String {
     format!("{value:.3}")
 }
 
+/// Escapes a drawtext option value (text or font path) for use inside single
+/// quotes in a filter graph (`text='…'`). Two FFmpeg parsers see the value:
+/// the graph parser keeps quoted characters verbatim (so `,` `;` `[` `]` need
+/// nothing), then the option parser unescapes it again. Therefore `\`, `'`
+/// and `:` are option-escaped (`\\`, `\'`, `\:`), every `'` additionally
+/// closes and reopens the graph-level quote (`'` → `\'\''`), and leading or
+/// trailing spaces are escaped so the option parser does not trim them.
+/// Always used together with `expansion=none`, so drawtext itself does not
+/// interpret `%` or `\`.
 fn escape_drawtext(value: &str) -> String {
+    let leading_spaces_end = value.len() - value.trim_start_matches(' ').len();
+    let trailing_spaces_start = value.trim_end_matches(' ').len();
     let mut out = String::with_capacity(value.len() + 16);
-    for character in value.chars() {
+    for (index, character) in value.char_indices() {
         match character {
             '\\' => out.push_str("\\\\"),
-            '\'' => out.push_str("'\\''"),
+            '\'' => out.push_str("\\'\\''"),
             ':' => out.push_str("\\:"),
-            ',' => out.push_str("\\,"),
-            '%' => out.push_str("\\%"),
             '\r' => {}
+            ' ' if index < leading_spaces_end || index >= trailing_spaces_start => out.push_str("\\ "),
             other => out.push(other),
         }
     }
@@ -872,16 +888,32 @@ fn color_for_filter(value: &str) -> String {
     }
 }
 
-fn map_video_filter(key: &str) -> Option<&'static str> {
-    match key.trim().to_ascii_lowercase().as_str() {
-        "grayscale" => Some("hue=s=0"),
-        "contrast" => Some("eq=contrast=1.6:saturation=1.4"),
-        "vintage" => Some("colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131"),
-        "invert" => Some("negate"),
-        "fast2x" => Some("setpts=0.5*PTS"),
-        "slow05x" => Some("setpts=2.0*PTS"),
-        "reverse" => Some("reverse"),
-        _ => None,
+/// Role of the plan's `video_filter` key in the graph (design §4.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VideoPreset {
+    None,
+    /// Colour preset applied to every frame right after `fps`.
+    Color(&'static str),
+    /// `setpts=0.5*PTS` before `fps`: samples every other source frame. After
+    /// `fps` it produced fractional PTS and the CLI dropped frames (B1).
+    Fast2x,
+    /// `setpts=2.0*PTS` after `fps`: every frame lasts 2/F.
+    Slow05x,
+    /// `reverse` after overlays and timing edits, so frame indices stay in
+    /// source order.
+    Reverse,
+}
+
+fn video_preset(key: Option<&str>) -> VideoPreset {
+    let Some(key) = key.map(|value| value.trim().to_ascii_lowercase()) else {
+        return VideoPreset::None;
+    };
+    match key.as_str() {
+        "fast2x" => VideoPreset::Fast2x,
+        "slow05x" => VideoPreset::Slow05x,
+        "reverse" => VideoPreset::Reverse,
+        // grayscale / contrast / vintage / invert share the per-frame effect filters.
+        other => frame_edits::effect_filter(other).map_or(VideoPreset::None, VideoPreset::Color),
     }
 }
 
@@ -999,9 +1031,10 @@ fn scale_image_overlay(image: &ImageOverlay, crop_x: u32, crop_y: u32, scale_fac
     }
 }
 
-/// Shared prefix of every graph fed from the plan's video stream (crop, scale,
-/// fps, video preset). Frame extraction uses the same chain so that extracted
-/// file `n` is the frame every timeline filter sees as `n`.
+/// Shared prefix of every graph fed from the plan's video stream:
+/// `crop?,scale,[setpts=0.5*PTS,]fps=F[,colour preset][,setpts=2.0*PTS]`.
+/// Frame extraction uses the same chain, so extracted file `n` is the frame
+/// every timeline filter after it sees as `n`.
 fn base_chain(plan: &RenderPlan) -> String {
     let mut chain = String::new();
     if let Some(crop) = &plan.crop {
@@ -1009,13 +1042,29 @@ fn base_chain(plan: &RenderPlan) -> String {
     }
     let scale_h = if plan.is_mp4() || plan.is_avif() { -2 } else { -1 };
     chain.push_str(&format!("scale={}:{}:flags=lanczos", plan.output_width, scale_h));
+    let preset = video_preset(plan.video_filter.as_deref());
+    if preset == VideoPreset::Fast2x {
+        chain.push_str(",setpts=0.5*PTS");
+    }
     chain.push_str(&format!(",fps={}", plan.fps));
-    if let Some(filter_key) = &plan.video_filter {
-        if let Some(expr) = map_video_filter(filter_key) {
-            chain.push_str(&format!(",{}", expr));
+    match preset {
+        VideoPreset::Color(filter) => {
+            chain.push(',');
+            chain.push_str(filter);
         }
+        VideoPreset::Slow05x => chain.push_str(",setpts=2.0*PTS"),
+        VideoPreset::None | VideoPreset::Fast2x | VideoPreset::Reverse => {}
     }
     chain
+}
+
+/// Filters that run after every overlay: `reverse` for the reverse preset.
+fn post_overlay_filters(plan: &RenderPlan) -> Vec<String> {
+    let mut filters = Vec::new();
+    if video_preset(plan.video_filter.as_deref()) == VideoPreset::Reverse {
+        filters.push("reverse".to_string());
+    }
+    filters
 }
 
 /// Placement of a drawtext layer.
@@ -1041,6 +1090,8 @@ fn drawtext_filter(
     if let Some(fontfile) = fontfile {
         parts.push(format!("fontfile='{}'", escape_drawtext(fontfile)));
     }
+    // Literal text: no %{…} expansion, no backslash processing by drawtext.
+    parts.push("expansion=none".to_string());
     parts.push(format!("text='{}'", escape_drawtext(content)));
     parts.push(format!("fontcolor={}", color_for_filter(&style.color)));
     parts.push(format!("fontsize={}", style.size));
@@ -1148,9 +1199,11 @@ fn gif_dither(quality: Option<&str>) -> &'static str {
 }
 
 /// GIF palette tail, to be appended to the label of the composed stream.
+/// `palettegen=stats_mode=diff` never counts the colours of the last frame it
+/// receives, so the palette branch gets one extra black frame (B4).
 fn gif_palette_tail(plan: &RenderPlan) -> String {
     format!(
-        "split[gif][palette];[palette]palettegen=stats_mode=diff[p];[gif][p]paletteuse=dither={}[vout]",
+        "split[gif][palette];[palette]tpad=stop=1:stop_mode=add:color=black,palettegen=stats_mode=diff[p];[gif][p]paletteuse=dither={}[vout]",
         gif_dither(plan.quality.as_deref())
     )
 }
@@ -1182,6 +1235,7 @@ fn build_filter_graph_with_font(plan: &RenderPlan, fontfile: Option<&str>) -> St
         .as_ref()
         .map(|img| scale_image_overlay(img, crop_x, crop_y, scale_factor));
     let has_advanced = active_layers.iter().any(|l| l.has_advanced_transform());
+    let post_filters = post_overlay_filters(plan);
 
     let mut source = base_chain(plan);
     if let Some(adj) = &plan.image_adjustments {
@@ -1209,6 +1263,10 @@ fn build_filter_graph_with_font(plan: &RenderPlan, fontfile: Option<&str>) -> St
                 "[base];[1:v]scale={}:{}:flags=lanczos[sticker];[base][sticker]overlay={}:{}:eof_action=pass",
                 image.width, -1, image.x, image.y
             ));
+        }
+        for filter in &post_filters {
+            graph.push(',');
+            graph.push_str(filter);
         }
         if plan.is_webp() {
             graph.push_str("[vout]");
@@ -1320,12 +1378,14 @@ fn build_filter_graph_with_font(plan: &RenderPlan, fontfile: Option<&str>) -> St
             current_stream = "[composed]".to_string();
         }
 
+        let post_chain: String = post_filters.iter().map(|filter| format!("{},", filter)).collect();
         if plan.is_webp() {
-            graph_parts.push(format!("{}[vout]", current_stream));
+            // A label-only chain ("[v_1][vout]") is rejected by FFmpeg (B6).
+            graph_parts.push(format!("{}{}null[vout]", current_stream, post_chain));
         } else if plan.is_avif() || plan.is_mp4() {
-            graph_parts.push(format!("{}format=yuv420p[vout]", current_stream));
+            graph_parts.push(format!("{}{}format=yuv420p[vout]", current_stream, post_chain));
         } else {
-            graph_parts.push(format!("{}{}", current_stream, gif_palette_tail(plan)));
+            graph_parts.push(format!("{}{}{}", current_stream, post_chain, gif_palette_tail(plan)));
         }
 
         graph_parts.join(";")
@@ -2287,8 +2347,13 @@ mod tests {
 
     #[test]
     fn escapes_drawtext_filter_delimiters() {
-        assert_eq!(escape_drawtext("a:b, 100%"), "a\\:b\\, 100\\%");
-        assert_eq!(escape_drawtext("it's"), "it'\\''s");
+        // B5: option-level escaping of `\` `'` `:` inside a graph-level quoted
+        // value; `,` and `%` stay literal (graph quotes + expansion=none).
+        assert_eq!(escape_drawtext("a:b, 100%"), "a\\:b, 100%");
+        assert_eq!(escape_drawtext("it's"), "it\\'\\''s");
+        assert_eq!(escape_drawtext("a\\b"), "a\\\\b");
+        assert_eq!(escape_drawtext("  hi  "), "\\ \\ hi\\ \\ ");
+        assert_eq!(escape_drawtext("x;y[z]=w"), "x;y[z]=w");
     }
 
     #[test]
@@ -3349,6 +3414,209 @@ mod tests {
         assert_eq!(
             path_to_string(unc_path).unwrap(),
             r"C:\Users\meme\stickers\deal_with_it.png"
+        );
+    }
+
+    const TEST_FONT: &str = "/fonts/Test Sans.ttf";
+
+    /// Graph with a pinned font so drawtext strings are deterministic.
+    fn graph_with_test_font(plan: &RenderPlan) -> String {
+        build_filter_graph_with_font(plan, Some(TEST_FONT))
+    }
+
+    fn small_plan(output_path: &str) -> RenderPlan {
+        let format = output_path.rsplit('.').next().unwrap_or("gif").to_string();
+        RenderPlan {
+            input_path: "input.mp4".to_string(),
+            output_path: output_path.to_string(),
+            start_secs: 0.0,
+            end_secs: 2.0,
+            output_width: 320,
+            fps: 10,
+            format: Some(format),
+            source_width: Some(640),
+            source_height: Some(360),
+            ..Default::default()
+        }
+    }
+
+    fn sticker() -> ImageOverlay {
+        // Source pixels; scaled by 320/640 to 80 px wide at (50, 50).
+        ImageOverlay {
+            path: "sticker.png".to_string(),
+            x: 100,
+            y: 100,
+            width: 160,
+        }
+    }
+
+    fn quote_text() -> TextOverlay {
+        // Source pixels; scaled by 0.5 to size 24 at (20, 30) with a 1 px stroke.
+        TextOverlay {
+            text: "it's 100%".to_string(),
+            x: 40,
+            y: 60,
+            size: 48,
+            color: "#ffffff".to_string(),
+            stroke_width: Some(2),
+            stroke_color: Some("#000000".to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn builds_exact_gif_graph_without_frame_edits() {
+        let plan = RenderPlan {
+            text_layers: Some(vec![quote_text()]),
+            image_overlay: Some(sticker()),
+            ..small_plan("output.gif")
+        };
+        assert_eq!(
+            graph_with_test_font(&plan),
+            "[0:v]scale=320:-1:flags=lanczos,fps=10,\
+             drawtext=fontfile='/fonts/Test Sans.ttf':expansion=none:text='it\\'\\''s 100%':fontcolor=0xffffff:fontsize=24:x=20:y=30:borderw=1:bordercolor=0x000000:box=0[base];\
+             [1:v]scale=80:-1:flags=lanczos[sticker];[base][sticker]overlay=50:50:eof_action=pass[composed];\
+             [composed]split[gif][palette];[palette]tpad=stop=1:stop_mode=add:color=black,palettegen=stats_mode=diff[p];[gif][p]paletteuse=dither=sierra2_4a[vout]"
+        );
+    }
+
+    #[test]
+    fn drawtext_uses_literal_expansion_and_escapes_font_path() {
+        let plan = RenderPlan {
+            text_layers: Some(vec![TextOverlay {
+                text: " a\\b: c, d ".to_string(),
+                x: 0,
+                y: 0,
+                size: 40,
+                color: "#ff0000".to_string(),
+                ..Default::default()
+            }]),
+            ..small_plan("output.webp")
+        };
+        assert_eq!(
+            build_filter_graph_with_font(&plan, Some("C:/Windows/Fonts/msyh.ttc")),
+            "[0:v]scale=320:-1:flags=lanczos,fps=10,\
+             drawtext=fontfile='C\\:/Windows/Fonts/msyh.ttc':expansion=none:text='\\ a\\\\b\\: c, d\\ ':fontcolor=0xff0000:fontsize=20:x=0:y=0:box=0[vout]"
+        );
+        // Without a font file, expansion=none is the first option.
+        assert!(build_filter_graph_with_font(&plan, None).contains("drawtext=expansion=none:text='"));
+    }
+
+    #[test]
+    fn places_speed_presets_around_fps_and_reverse_after_overlays() {
+        let with_preset = |output: &str, preset: &str| RenderPlan {
+            video_filter: Some(preset.to_string()),
+            ..small_plan(output)
+        };
+
+        // B1: fast2x samples before fps instead of retiming after it.
+        assert_eq!(
+            graph_with_test_font(&with_preset("output.gif", "fast2x")),
+            "[0:v]scale=320:-1:flags=lanczos,setpts=0.5*PTS,fps=10[base];\
+             [base]split[gif][palette];[palette]tpad=stop=1:stop_mode=add:color=black,palettegen=stats_mode=diff[p];[gif][p]paletteuse=dither=sierra2_4a[vout]"
+        );
+        assert_eq!(
+            graph_with_test_font(&with_preset("output.mp4", "slow05x")),
+            "[0:v]scale=320:-2:flags=lanczos,fps=10,setpts=2.0*PTS,format=yuv420p[vout]"
+        );
+        assert_eq!(
+            graph_with_test_font(&with_preset("output.avif", " Grayscale ")),
+            "[0:v]scale=320:-2:flags=lanczos,fps=10,hue=s=0,format=yuv420p[vout]"
+        );
+
+        // Reverse runs after text and sticker overlays.
+        let reverse_webp = RenderPlan {
+            image_overlay: Some(sticker()),
+            ..with_preset("output.webp", "reverse")
+        };
+        assert_eq!(
+            graph_with_test_font(&reverse_webp),
+            "[0:v]scale=320:-1:flags=lanczos,fps=10[base];[1:v]scale=80:-1:flags=lanczos[sticker];\
+             [base][sticker]overlay=50:50:eof_action=pass,reverse[vout]"
+        );
+        let reverse_gif = RenderPlan {
+            text_layers: Some(vec![quote_text()]),
+            ..with_preset("output.gif", "reverse")
+        };
+        assert_eq!(
+            graph_with_test_font(&reverse_gif),
+            "[0:v]scale=320:-1:flags=lanczos,fps=10,\
+             drawtext=fontfile='/fonts/Test Sans.ttf':expansion=none:text='it\\'\\''s 100%':fontcolor=0xffffff:fontsize=24:x=20:y=30:borderw=1:bordercolor=0x000000:box=0,reverse[base];\
+             [base]split[gif][palette];[palette]tpad=stop=1:stop_mode=add:color=black,palettegen=stats_mode=diff[p];[gif][p]paletteuse=dither=sierra2_4a[vout]"
+        );
+        let reverse_mp4 = RenderPlan {
+            image_overlay: Some(sticker()),
+            ..with_preset("output.mp4", "reverse")
+        };
+        assert!(graph_with_test_font(&reverse_mp4)
+            .ends_with("[base][sticker]overlay=50:50:eof_action=pass,reverse,format=yuv420p[vout]"));
+    }
+
+    #[test]
+    fn webp_advanced_text_graph_ends_with_null_filter() {
+        let rotated = TextOverlay {
+            text: "旋转".to_string(),
+            x: 80,
+            y: 100,
+            size: 56,
+            color: "#FFFF00".to_string(),
+            rotation: Some(45),
+            ..Default::default()
+        };
+        let plan = RenderPlan {
+            text_layers: Some(vec![rotated]),
+            ..small_plan("output.webp")
+        };
+        // B6: "[v_1][vout]" alone is not a valid chain; "[v_1]null[vout]" is.
+        assert_eq!(
+            graph_with_test_font(&plan),
+            "[0:v]scale=320:-1:flags=lanczos,fps=10[v0];\
+             color=c=black@0.0:s=232x204:d=2.00,format=rgba,\
+             drawtext=fontfile='/fonts/Test Sans.ttf':expansion=none:text='旋转':fontcolor=0xFFFF00:fontsize=28:x=(w-text_w)/2:y=(h-text_h)/2:box=0,\
+             rotate=45*PI/180:c=none:ow=rotw(45*PI/180):oh=roth(45*PI/180)[t_1];\
+             [v0][t_1]overlay=68-w/2:64-h/2:eof_action=pass[v_1];[v_1]null[vout]"
+        );
+
+        let reversed = RenderPlan {
+            video_filter: Some("reverse".to_string()),
+            ..plan.clone()
+        };
+        assert!(graph_with_test_font(&reversed).ends_with("[v_1]reverse,null[vout]"));
+    }
+
+    #[test]
+    fn validates_up_to_sixteen_text_layers() {
+        let media = MediaInfo {
+            path: "in.mp4".to_string(),
+            file_name: "in.mp4".to_string(),
+            format: "mov,mp4,m4a,3gp,3g2,mj2".to_string(),
+            duration_secs: 5.0,
+            width: 1280,
+            height: 720,
+            fps: 30.0,
+            has_audio: false,
+        };
+        let layer = TextOverlay {
+            text: "层".to_string(),
+            x: 10,
+            y: 10,
+            size: 24,
+            color: "#ffffff".to_string(),
+            ..Default::default()
+        };
+        let plan = RenderPlan {
+            output_path: env::temp_dir().join("test_layers.gif").to_string_lossy().to_string(),
+            text_layers: Some(vec![layer.clone(); 16]),
+            ..small_plan("output.gif")
+        };
+        assert!(validate_render_plan(&plan, &media).is_ok());
+        let too_many = RenderPlan {
+            text_layers: Some(vec![layer; 17]),
+            ..plan
+        };
+        assert_eq!(
+            validate_render_plan(&too_many, &media).expect_err("17 layers").code,
+            "INVALID_TEXT_LAYERS"
         );
     }
 }
