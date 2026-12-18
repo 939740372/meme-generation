@@ -16,7 +16,7 @@ export const showExactStickerCoords = ref(false);
 export const isSaveTemplateModalOpen = ref(false);
 export const isUpdateModalOpen = ref(false);
 
-// 导出结果卡片是否已被手动关闭：每次开始新的单个导出时重置为 false（供后续界面使用）
+// 导出结果卡片是否已被手动关闭：每次开始新的单个导出时重置为 false（ExportResultCard 使用）
 export const exportResultDismissed = ref(false);
 
 export function toggleDrawerTab(tab: DrawerTab): void {
@@ -43,12 +43,17 @@ export function openTemplatesDrawer(): void {
   isDrawerOpen.value = true;
 }
 
+/** Toast 语气：决定提示条图标（CircleCheck / Info / CircleAlert，design §11）。 */
+export type ToastTone = "success" | "info" | "error";
+
 export const toastText = ref("");
+export const toastTone = ref<ToastTone>("success");
 export const toastVisible = ref(false);
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
-export function showToast(text: string): void {
+export function showToast(text: string, tone: ToastTone = "success"): void {
   toastText.value = text;
+  toastTone.value = tone;
   toastVisible.value = true;
   if (toastTimer) {
     clearTimeout(toastTimer);

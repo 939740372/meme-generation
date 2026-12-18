@@ -11,6 +11,8 @@ const props = withDefaults(
     variant?: "primary" | "secondary" | "tonal" | "danger";
     size?: UiSize;
     disabled?: boolean;
+    /** 只禁用主按钮，下拉菜单仍可打开（菜单项各自的 disabled 照常生效）。 */
+    mainDisabled?: boolean;
     /** 主按钮加载中（下拉部分仍可用，除非 disabled / menuDisabled）。 */
     loading?: boolean;
     items: UiMenuItem[];
@@ -25,6 +27,7 @@ const props = withDefaults(
     variant: "primary",
     size: "md",
     disabled: false,
+    mainDisabled: false,
     loading: false,
     icon: undefined,
     menuLabel: "更多选项",
@@ -48,7 +51,7 @@ const chevronSize = computed(() => (props.size === "sm" ? 14 : 16));
       class="ui-split__main"
       :variant="variant"
       :size="size"
-      :disabled="disabled"
+      :disabled="disabled || mainDisabled"
       :loading="loading"
       :icon="icon"
       @click="emit('click', $event)"

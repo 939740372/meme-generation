@@ -128,6 +128,7 @@ function onGlobalKeydown(e: KeyboardEvent): void {
 | `variant` | `primary \| secondary \| tonal \| danger` | `primary` | |
 | `size` | `UiSize` | `md` | |
 | `disabled` | boolean | false | 主按钮和下拉一起禁用 |
+| `mainDisabled` | boolean | false | 只禁用主按钮，下拉仍可打开（菜单项自身的 `disabled` 照常生效） |
 | `loading` | boolean | false | 只影响主按钮，下拉仍可用 |
 | `icon` | Component | — | 主按钮前置图标 |
 | `menuLabel` | string | `更多选项` | 下拉按钮的可读名称 |
