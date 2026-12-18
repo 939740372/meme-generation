@@ -994,8 +994,48 @@ mod tests {
         assert!(instance.root.exists());
         let root = instance.root.clone();
         drop(instance);
-        assert_eq!(sweep_instances_in(&instances, None, later).unwrap(), 1);
+        assert_eq!(sweep_after_unlock(&instances, None, later), 1);
         assert!(!root.exists());
+    }
+
+    /// Sweep right after a lock was dropped. Other tests spawn processes
+    /// concurrently, and a child being spawned briefly shares every open file
+    /// (and with it the lock) until its exec closes the CLOEXEC descriptors, so
+    /// the release can take a moment to become visible.
+    fn sweep_after_unlock(instances: &Path, keep: Option<&Path>, now: SystemTime) -> usize {
+        for _ in 0..200 {
+            let removed = sweep_instances_in(instances, keep, now).unwrap();
+            if removed > 0 {
+                return removed;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        0
+    }
+
+    /// The only test that touches the process-global instance root (it ends closed).
+    #[test]
+    fn global_instance_root_lifecycle() {
+        let root = instance_root().unwrap();
+        assert_eq!(instance_root().unwrap(), root, "created once");
+        assert_eq!(root.parent().unwrap(), instances_dir().as_path());
+        assert_eq!(current_instance_root().as_deref(), Some(root.as_path()));
+        let other = File::open(root.join(LOCK_FILE)).unwrap();
+        assert!(matches!(other.try_lock(), Err(TryLockError::WouldBlock)));
+        drop(other);
+
+        let mut args: Vec<String> = ["-filter_complex", "[0:v]null[vout]"].map(String::from).to_vec();
+        let graph = use_graph_file_if_needed(&mut args, true, "render-global").unwrap().unwrap();
+        assert!(graph.path().starts_with(root.join(GRAPHS_DIR)));
+        let mut short: Vec<String> = ["-filter_complex", "[0:v]null[vout]"].map(String::from).to_vec();
+        assert!(use_graph_file_if_needed(&mut short, false, "render-short").unwrap().is_none());
+
+        cleanup_instance_root();
+        assert!(!root.exists());
+        drop(graph); // the file is already gone with the root
+        assert_eq!(instance_root().err().unwrap().code, "TEMP_DIR_UNAVAILABLE");
+        assert!(current_instance_root().is_none());
+        cleanup_instance_root(); // idempotent
     }
 
     #[test]
@@ -1053,7 +1093,7 @@ mod tests {
         }
 
         drop(live_lock);
-        assert_eq!(sweep_instances_in(&instances, Some(&own), later).unwrap(), 1);
+        assert_eq!(sweep_after_unlock(&instances, Some(&own), later), 1);
         assert!(!live.exists());
         // A missing instances directory is not an error.
         assert_eq!(
