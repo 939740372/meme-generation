@@ -76,6 +76,7 @@
 | `state/templates.ts` | 修改 | 存为模板时排除带 `frameSpan` 的图层 |
 | `state/render.ts` | 修改 | 导出/加入队列前调用 `ensureFreshFrameSet()`；全部跳过时阻止；MP4 原声 + 时序修改时确认提示 |
 | `components/frames/FrameStage.vue` | 新增 | 当前帧图像 + 叠加层（文字/贴纸，复用舞台拖拽坐标换算）+ CSS 近似画质/特效 + 精确渲染图层 + 抽帧进度/失败占位 |
+| `components/frames/FrameTimeline.vue` | 新增 | 逐帧模式底部卡片：第一行 `FrameTransport`，第二行 `FilmStrip`（design §2.1） |
 | `components/frames/FilmStrip.vue` | 新增 | 缩略图条（按显示顺序）、标记、点击/Shift 选择、自动滚动 |
 | `components/frames/FrameTransport.vue` | 新增 | 首/上/播放/下/末帧、循环、帧计数、输出帧数与时长 |
 | `components/frames/FrameInspector.vue` | 新增 | 所选帧信息、跳过、定格（UiSelect）、单帧特效（UiSegmented）、画质覆盖（滑块组 + 预设 + 恢复全局）、该帧文字列表与“添加文字”、精确渲染、清除修改 |
@@ -84,6 +85,9 @@
 | `components/inspector/TextInspector.vue` | 修改 | 图层“显示范围”（全部帧 / 指定帧），图层列表范围标记 |
 | `components/inspector/CanvasInspector.vue`、`ExportInspector.vue`、`components/stage/TimelineBar.vue` | 修改 | 逐帧模式锁定截取/帧率/裁切/尺寸/预设并提示 |
 | `components/stage/PreviewStage.vue` | 修改 | 剪辑模式仅显示播放头处于范围内的逐帧文字 |
+| `components/dialogs/ConfirmDialog.vue` | 新增 | 通用二次确认弹窗（`UiModal`），由 `state/ui.ts` 的 `confirmAction({ title, message, confirmLabel, danger })` 驱动 |
+| `state/ui.ts` | 修改 | `confirmAction()` 状态与 Promise 结果 |
+| `state/keyboard.ts` | 修改 | 逐帧模式快捷键路由（← → Shift+← → Home End 空格 Esc，输入框聚焦时不拦截，沿用焦点来源规则） |
 | `App.vue` | 修改 | 逐帧模式下舞台区域切换为 `FrameStage + FilmStrip + FrameTransport`；键盘快捷键路由 |
 | `tests/frameMath.test.ts` | 新增 | `node --test` 单元测试（Node 22 原生类型剥离，无新依赖） |
 | `package.json` | 修改 | 新增脚本 `"test:unit": "node --test tests/"`（不新增依赖） |
@@ -230,7 +234,7 @@
 ### Rust 自测（后端阶段）
 
 - 日期：2026-12-18
-- 范围：后端阶段（`src-tauri/`），代码至提交 `8e780f9`；前端、`pnpm build` 与 `pnpm tauri:dev` 冒烟属于前端阶段，未在此记录。
+- 范围：后端阶段（`src-tauri/`），代码至提交 `2543de0`（变基到 `feature/modern-desktop-ui` 后的 SHA）；前端、`pnpm build` 与 `pnpm tauri:dev` 冒烟属于前端阶段，未在此记录。
 - 平台：macOS 27.3，arm64（Apple Silicon）；rustc / cargo 1.100.0；sidecar FFmpeg 9.0.2（`src-tauri/binaries/ffmpeg-aarch64-apple-darwin` 与 `ffprobe-aarch64-apple-darwin`，未提交）。
 - 命令（在仓库根目录执行；`CARGO_TARGET_DIR` 指向共享的 target 目录，只影响编译缓存位置）：
 
@@ -249,7 +253,7 @@
 | `git diff --check` | 无输出 | 无输出 |
 
 - 缺少 FFmpeg 时：sidecar 测试失败并提示设置 `MEME_SKIP_FFMPEG_TESTS=1`；设置后打印 “skipped: …” 并通过（已用不存在的 `FFMPEG_BINARY` 验证两种情况）。
-- 修复前对照：把新的 sidecar 测试放到修复前的提交 `802923f` 上运行（临时 worktree，已删除），全部按原缺陷失败：
+- 修复前对照：把新的 sidecar 测试放到修复前的提交 `b681b7d`（变基前为 `802923f`）上运行（临时 worktree，已删除），全部按原缺陷失败：
   - 长编辑列表：FFmpeg 报错，导出失败；
   - 彩色矩阵：GIF 无预设时 20 帧全部变化；逐帧覆盖 + 全局暗角：第 10–19 帧变化；
   - 末帧文字：第 16 帧没有文字；
