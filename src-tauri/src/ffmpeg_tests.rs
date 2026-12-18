@@ -1265,6 +1265,10 @@ fn extracts_previews_and_exports_with_ffmpeg() {
     let png = dir.join("preview.png");
     let preview = frames::run_frame_preview(&state, plan.clone(), 7, Some(&root)).unwrap();
     assert_close(&png_lumas(&preview, &png), &source[7..8], 3);
+    // With a caller task id (cancellable through cancel_render) the result is the same.
+    let with_id = frames::run_frame_preview_task(&state, plan.clone(), 7, Some(&root), Some("preview-it")).unwrap();
+    assert_eq!(with_id, preview);
+    assert!(state.processes.lock().unwrap().is_empty());
     let edits = FrameEdits {
         frame_count: set.frame_count,
         signature: set.signature.clone(),

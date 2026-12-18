@@ -970,14 +970,46 @@ fn preview_args(plan: &RenderPlan, hw_info: &HardwareAccelerationInfo, graph: St
     args
 }
 
-/// Blocking body of `render_frame_preview`; graph files go under `root` (or
-/// this instance's root when `None`).
+/// Blocking body of `render_frame_preview` without a caller task id; graph
+/// files go under `root` (or this instance's root when `None`).
+#[cfg(test)]
 pub(crate) fn run_frame_preview(
+    state: &RenderState,
+    plan: RenderPlan,
+    frame_index: u32,
+    root: Option<&Path>,
+) -> CommandResult<String> {
+    run_frame_preview_task(state, plan, frame_index, root, None)
+}
+
+fn preview_cancelled_error() -> AppError {
+    app_error("CANCELLED", "单帧渲染已取消。")
+}
+
+/// Blocking body of `render_frame_preview`. With `task_id` the preview is
+/// reserved and registered under that id, so `cancel_render(taskId)` stops it
+/// (also before FFmpeg starts, or right after invoking: the early cancel is
+/// kept like an extraction's); without one an internal id is used.
+pub(crate) fn run_frame_preview_task(
     state: &RenderState,
     mut plan: RenderPlan,
     frame_index: u32,
     root: Option<&Path>,
+    task_id: Option<&str>,
 ) -> CommandResult<String> {
+    let reservation = match task_id {
+        Some(id) => {
+            validate_task_id(id)?;
+            Some(TaskReservation::acquire(state, id).map_err(|error| {
+                if error.code == "CANCELLED" {
+                    preview_cancelled_error()
+                } else {
+                    error
+                }
+            })?)
+        }
+        None => None,
+    };
     let media = probe_media(Path::new(&plan.input_path))?;
     fill_source_size(&mut plan, &media);
     validate_preview_plan(&plan, &media)?;
@@ -1008,13 +1040,16 @@ pub(crate) fn run_frame_preview(
         return Err(out_of_range());
     }
 
-    let preview_id = next_preview_id();
+    let preview_id = task_id.map(str::to_string).unwrap_or_else(next_preview_id);
     let has_edits = plan.frame_edits.is_some();
     let mut args = preview_args(&plan, cached_hardware_info(), build_preview_graph(&plan, frame_index));
     let graph_file = match root {
         Some(root) => use_graph_file_in(&mut args, has_edits, root, &preview_id)?,
         None => use_graph_file_if_needed(&mut args, has_edits, &preview_id)?,
     };
+    if reservation.as_ref().is_some_and(TaskReservation::is_cancelled) {
+        return Err(preview_cancelled_error());
+    }
     let mut child = spawn_ffmpeg(&args)?;
     let png_reader = child.stdout.take().map(|mut stdout| {
         thread::spawn(move || {
@@ -1026,13 +1061,20 @@ pub(crate) fn run_frame_preview(
     let errors = spawn_last_line_reader(child.stderr.take());
     let process = ManagedProcess {
         child: Arc::new(Mutex::new(child)),
-        cancelled: Arc::new(AtomicBool::new(false)),
+        cancelled: reservation
+            .as_ref()
+            .map(|reservation| reservation.cancelled.clone())
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
         output: None,
     };
-    // Registered so the exit hook can kill it; the id is never shown to the frontend.
+    // Registered so the exit hook (and `cancel_render` with the caller's id) can kill it.
     if let Err(error) = register_process(state, &preview_id, &process) {
         kill_and_reap(&process);
         return Err(error);
+    }
+    if process.cancelled.load(Ordering::SeqCst) {
+        // Cancelled between the check above and the registration.
+        kill_and_reap(&process);
     }
     let outcome = wait_for_exit(
         &process.child,
@@ -1048,13 +1090,13 @@ pub(crate) fn run_frame_preview(
         .unwrap_or_default();
     let last_error = join_last_line(errors);
     unregister_process(state, &preview_id);
+    // A cancel after the registration ended still marks the result as unwanted.
+    drop(reservation);
 
     match outcome {
+        _ if process.cancelled.load(Ordering::SeqCst) => Err(preview_cancelled_error()),
         WaitOutcome::TimedOut => Err(app_error("TIMEOUT", "单帧渲染超过 30 秒，已停止。")),
         WaitOutcome::Unknown => Err(app_error("FFMPEG_FAILED", "无法读取 FFmpeg 进程状态。")),
-        WaitOutcome::Exited(_) if process.cancelled.load(Ordering::SeqCst) => {
-            Err(app_error("CANCELLED", "单帧渲染已取消。"))
-        }
         WaitOutcome::Exited(status) if !status.success() => {
             Err(app_error("FFMPEG_FAILED", trim_error(last_error)))
         }
@@ -1066,14 +1108,18 @@ pub(crate) fn run_frame_preview(
 
 /// Renders source-order frame `frameIndex` exactly as the export would before
 /// timing, reverse and the format tail (GIF palette is not applied), as a PNG data URL.
+/// With an optional `taskId` it can be stopped with `cancel_render(taskId)` (then `CANCELLED`).
 #[tauri::command]
 pub(crate) async fn render_frame_preview(
     state: State<'_, RenderState>,
     plan: RenderPlan,
     frame_index: u32,
+    task_id: Option<String>,
 ) -> CommandResult<String> {
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || run_frame_preview(&state, plan, frame_index, None))
+    tauri::async_runtime::spawn_blocking(move || {
+        run_frame_preview_task(&state, plan, frame_index, None, task_id.as_deref())
+    })
         .await
         .map_err(blocking_task_error)?
 }
@@ -1119,6 +1165,31 @@ mod tests {
         assert!(TaskReservation::acquire(&RenderState::default(), "frames-dup").is_ok());
         drop(first);
         assert!(TaskReservation::acquire(&state, "frames-dup").is_ok());
+    }
+
+    #[test]
+    fn previews_with_a_task_id_honour_cancels_before_ffmpeg_starts() {
+        let state = RenderState::default();
+        let plan = RenderPlan {
+            input_path: "/nonexistent/meme-studio-preview.mp4".to_string(),
+            ..Default::default()
+        };
+        // cancel_render right after render_frame_preview: CANCELLED before probing.
+        assert!(!cancel_frame_task(&state, "preview-early"));
+        let error = run_frame_preview_task(&state, plan.clone(), 0, None, Some("preview-early")).unwrap_err();
+        assert_eq!((error.code.as_str(), error.message.as_str()), ("CANCELLED", "单帧渲染已取消。"));
+        // An invalid id is rejected; a valid one gets past the reservation and
+        // fails on the missing input, leaving no reservation or process behind.
+        assert_eq!(
+            run_frame_preview_task(&state, plan.clone(), 0, None, Some("../x")).unwrap_err().code,
+            "INVALID_TASK_ID"
+        );
+        assert_ne!(
+            run_frame_preview_task(&state, plan, 0, None, Some("preview-1")).unwrap_err().code,
+            "CANCELLED"
+        );
+        assert!(lock_tasks(&state.frame_tasks).active.is_empty());
+        assert!(state.processes.lock().unwrap().is_empty());
     }
 
     #[test]

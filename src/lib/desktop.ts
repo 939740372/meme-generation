@@ -460,11 +460,14 @@ export async function releaseFrames(dir: string): Promise<void> {
   }
 }
 
-/** 以导出滤镜链（不含帧时序、倒放与 GIF 调色板）渲染源顺序第 frameIndex 帧，返回 PNG data URL。 */
-export async function renderFramePreview(plan: RenderPlan, frameIndex: number): Promise<string> {
+/**
+ * 以导出滤镜链（不含帧时序、倒放与 GIF 调色板）渲染源顺序第 frameIndex 帧，返回 PNG data URL。
+ * 传入 taskId（`[A-Za-z0-9_-]{1,64}`，每次新建）时可用 `cancelRender(taskId)` 取消，命令随后以 CANCELLED 失败。
+ */
+export async function renderFramePreview(plan: RenderPlan, frameIndex: number, taskId?: string): Promise<string> {
   requireFramesDesktop();
   try {
-    return await invoke<string>("render_frame_preview", { plan, frameIndex });
+    return await invoke<string>("render_frame_preview", taskId ? { plan, frameIndex, taskId } : { plan, frameIndex });
   } catch (error) {
     throw toFrameCommandError("preview", error);
   }
