@@ -45,6 +45,7 @@
 ### 键盘与应用级快捷键（design §12）
 
 - **Space**：会自行处理空格的控件都会调用 `preventDefault()`，包括 UiSwitch、UiSegmented、UiTabs、UiSelect、UiMenu 和 UiColorField 色板。其余原生 `<button>`（UiButton / UiIconButton / 可折叠 UiSection 的标题按钮等）不会 preventDefault，由浏览器在 keyup 时激活。
+  - 注意：Chromium / WebView2 中鼠标点击会让按钮保持焦点；UiMenu、UiModal 关闭后也会把焦点还给触发按钮。应用级空格快捷键若一律给按钮让路，鼠标用户按空格会再次触发刚点过的按钮。本应用只在按钮经键盘导航（Tab、方向键）获得焦点时让路，见 `src/state/keyboard.ts`。不能用 `:focus-visible` 判断：Chromium 在派发 keydown 前就让焦点元素匹配它。
 - **Esc**：所有弹出层和弹窗都登记在同一个“关闭层栈”里：
   - 监听挂在 `document` 冒泡阶段，Esc 只关闭最上层，并调用 `preventDefault()` + `stopPropagation()`，所以 `window` 上的监听收不到这次按键。
   - NumberField 和 ColorField 的 HEX 输入框有未提交的编辑时，Esc 先撤销编辑，同样会拦截按键。
@@ -56,8 +57,9 @@ function onGlobalKeydown(e: KeyboardEvent): void {
   if (e.defaultPrevented || e.repeat || e.isComposing) return;
   const target = e.target as HTMLElement | null;
   if (target?.closest("input, textarea, select, [contenteditable='true']")) return;
-  if (e.key === " " && !target?.closest("button, [role='button'], a[href]")) {
-    e.preventDefault(); // 原生按钮会在 keyup 时自行激活，空格快捷键需要给它让路
+  // focusedByKeyboardNavigation：焦点是否经 Tab/方向键获得（需自行跟踪，见上方注意事项）
+  if (e.key === " " && !(focusedByKeyboardNavigation(target) && target?.closest("button, [role='button'], a[href]"))) {
+    e.preventDefault(); // 阻止按钮在 keyup 时被激活；经键盘导航聚焦的按钮则让路
     togglePlay();
   } else if (e.key === "Escape" && !hasDismissLayer()) {
     closeAssetPanel(); // 顺序：下拉/弹出层 → 弹窗 → 素材面板
@@ -291,6 +293,7 @@ function onGlobalKeydown(e: KeyboardEvent): void {
 | `modelValue` | `number \| null \| undefined` | — | |
 | `min` / `max` | number | — | 提交时钳制到该范围 |
 | `step` | number | 1 | 方向键和步进按钮的增量，也是提交时对齐的粒度（以 min 为基准） |
+| `snap` | boolean | true | 提交时是否按 step 取整；为 false 时只按 `precision` 取整，step 只作为步进增量（如时间字段：键入 12.34 秒保留原值，↑↓ 仍按 0.1 秒步进） |
 | `precision` | number | 随 step | 显示与提交的小数位 |
 | `prefix` / `suffix` | string | — | 如 `X`、`px`；也可以用同名插槽 |
 | `size` | `UiSize` | `md` | |
@@ -298,13 +301,15 @@ function onGlobalKeydown(e: KeyboardEvent): void {
 | `selectOnFocus` | boolean | true | 聚焦时全选 |
 | `steppers` | boolean | true | 悬停或聚焦时显示步进按钮（支持按住连发） |
 
-- 事件：`update:modelValue`、`change`。只在提交且值变化时触发，无效输入会回退。
+- 事件：`update:modelValue`、`change`。只在提交且值变化时触发，无效输入会回退。父组件修正或拒绝提交的值（如越界后收拢）时，输入框在更新后显示父组件的值。
+- 聚焦时被卸载（如切换分栏）会先提交未提交的编辑（WebKit 移除焦点元素时不派发 blur）。
 - 插槽：`prefix`、`suffix`。
 - 暴露：`focus()`、`blur()`、`select()`、`inputEl`。
 - 输入：`role="spinbutton"`；接受全角数字、逗号和带单位的输入。
+- 拖拽：画布/时间轴等在 `pointerdown` 上 `preventDefault()` 的拖拽，焦点不会离开输入框。拖拽开始前调用 `dom.ts` 的 `commitFocusedDraft()`，先提交 NumberField 与 ColorField HEX 的草稿，否则失焦时旧草稿会覆盖拖拽结果。
 - 键盘：
   - Enter 提交；
-  - ↑↓ 步进（按住 Shift 时 ×10）；
+  - ↑↓ 步进（按住 Shift 时 ×10）；当前值不在步长网格上时（如拖拽得到的 0.61），第一步先对齐到该方向上相邻的刻度（0.6 / 0.7），与原生 `stepUp()` / `stepDown()` 一致；
   - Esc：有未提交的编辑时撤销编辑（拦截 Esc），否则让输入框失焦。
 
 ```vue
@@ -386,6 +391,7 @@ function onGlobalKeydown(e: KeyboardEvent): void {
 | `icon` | Component | — | |
 | `description` | string | — | 标题下方的说明 |
 | `collapsible` | boolean | false | 标题行变为按钮（`aria-expanded`），左侧显示箭头 |
+| `titleFor` | string | — | 非折叠时把标题渲染为该 id 控件的 `<label>`，点击标题即切换该控件（如 `actions` 里的总开关） |
 | `open` | boolean | undefined | `v-model:open`；不绑定时由组件自己维护展开状态 |
 | `defaultOpen` | boolean | true | 非受控时的初始展开状态 |
 
@@ -396,8 +402,8 @@ function onGlobalKeydown(e: KeyboardEvent): void {
   - `badge`：标题后的徽标，只放非交互内容，因为可折叠时它位于标题按钮内。
 
 ```vue
-<UiSection title="裁切" :icon="Crop">
-  <template #actions><UiSwitch v-model="useCrop" size="sm" aria-label="启用裁切" /></template>
+<UiSection title="裁切" :icon="Crop" title-for="crop-switch">
+  <template #actions><UiSwitch id="crop-switch" v-model="useCrop" size="sm" aria-label="启用裁切" /></template>
   …
 </UiSection>
 ```
