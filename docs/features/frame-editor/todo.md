@@ -1,6 +1,6 @@
 # 细化 TODO：逐帧预览与精修 (frame-editor)
 
-- 状态：implementing
+- 状态：verifying
 - Feature slug：frame-editor
 - 分支：feature/frame-editor
 - 负责人：Claude (AI pair programmer)
@@ -48,16 +48,16 @@
 
 ## 5. Rust 测试
 
-- [ ] 单元测试：表达式、时序链、校验、转义字面量、长图走文件、实例锁清理、路径校验、前端载荷夹具反序列化
-- [ ] `#[ignore]` 集成测试，使用亮度编码样片 + 1×1 回读：
-  - [ ] 速度预设 × 格式帧数
-  - [ ] 删除/定格帧序
-  - [ ] enable 只改目标帧
-  - [ ] 转义与 `textfile` 一致
-  - [ ] GIF 末帧颜色
-  - [ ] WebP + 旋转文字
-  - [ ] 抽帧数 = 导出数
-  - [ ] 单帧 PNG
+- [x] 单元测试：表达式、时序链、校验、转义字面量、长图走文件、实例锁清理、路径校验、前端载荷夹具反序列化
+- [x] `#[ignore]` 集成测试，使用亮度编码样片 + 1×1 回读：
+  - [x] 速度预设 × 格式帧数
+  - [x] 删除/定格帧序
+  - [x] enable 只改目标帧
+  - [x] 转义与 `textfile` 一致
+  - [x] GIF 末帧颜色
+  - [x] WebP + 旋转文字
+  - [x] 抽帧数 = 导出数
+  - [x] 单帧 PNG
 
 ## 6. 前端基础
 
@@ -81,17 +81,17 @@
 
 ## 8. 测试和验证
 
-- [ ] Playwright：逐帧全流程截图 + mock 日志核对；捕获 `render_gif` 计划 JSON 作为 Rust 夹具
-- [ ] 对抗式审查并修复
-- [ ] 执行 `git diff --check`
-- [ ] 执行 `pnpm install`、`pnpm build`、`pnpm test:unit`
-- [ ] 执行 `cargo check --locked`、`cargo test`、`cargo test -- --ignored`
-- [ ] 完成 `pnpm tauri:dev` 冒烟（或记录阻塞原因）
-- [ ] 将真实结果写入 implementation.md §5
+- [x] Playwright：逐帧全流程截图 + mock 日志核对；捕获 `render_gif` 计划 JSON 作为 Rust 夹具
+- [x] 对抗式审查并修复
+- [x] 执行 `git diff --check`
+- [x] 执行 `pnpm install`、`pnpm build`、`pnpm test:unit`
+- [x] 执行 `cargo check --locked`、`cargo test`、`cargo test -- --ignored`
+- [ ] 完成 `pnpm tauri:dev` 冒烟（或记录阻塞原因）——由编排方单独执行
+- [x] 将真实结果写入 implementation.md §5
 
 ## 9. 合并准备
 
-- [ ] 同步五份 feature 文档状态和内容
+- [ ] 同步五份 feature 文档状态和内容（已统一为 verifying；冒烟后再更新）
 - [ ] 同步根目录 TODO.md
 - [ ] 检查敏感文件、用户媒体和生成物未进入提交
 - [ ] 确认工作区和 diff 范围清晰

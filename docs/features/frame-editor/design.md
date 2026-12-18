@@ -1,6 +1,6 @@
 # 设计文档：逐帧预览与精修 (frame-editor)
 
-- 状态：designed
+- 状态：verifying
 - Feature slug：frame-editor
 - 分支：feature/frame-editor
 - 负责人：Claude (AI pair programmer)
@@ -101,7 +101,7 @@
 `FrameTimeline`（替代播控时间栏，同样的卡片样式）由 `FrameTransport`（第一行）与 `FilmStrip`（第二行）组成。第一行为播控与信息：
 - 左侧：首帧 / 上一帧 / 播放·暂停 / 下一帧 / 末帧，循环开关（Repeat，`pressed`）；
 - 中部：“第 i / N 帧”与源时间 `0:01.30`；
-- 右侧：输出摘要“输出 M 帧 · X.XX 秒”，以及（有修改时）“已修改 K 帧”徽标。
+- 右侧：输出摘要“输出 M 帧 · X.XX 秒”，以及（有修改时）“已修改 K 帧”徽标。K 只计有画质覆盖、单帧特效、跳过或生效定格的帧；逐帧文字不计入（由胶片条的 T 标记与文字图层的范围徽标表示）。
 
 第二行为胶片条：
 - 横向滚动，缩略图高 64px、宽按输出比例，`loading="lazy"`；
@@ -236,7 +236,8 @@ export interface FramesProgress { taskId: string; progress: number; message: str
 | --- | --- | --- |
 | `frameMode` | `'clip' \| 'frames'` | 模式 |
 | `frameSet` | `FrameSetResult \| null` | 当前帧集 |
-| `frameSetParamsKey` | string | 前端可见的基准参数键（输入、起止、帧率、速度类型、裁切、宽度、颜色预设）；变化即视为过期 |
+| `frameSetParamsKey` | string | 完整基准参数键（输入、起止、帧率、速度类型、裁切、宽度、颜色预设）：与帧集抽取时一致才可在逐帧模式中直接复用，否则进入逐帧模式时重新抽帧 |
+| 帧号键（内部） | string | 只含决定帧号的参数（输入、起止、帧率、速度类型，与 Rust 签名一致）：与帧集一致时导出可直接换算帧号；裁切、宽度、颜色预设变化后导出不必重新抽帧 |
 | `frameExtraction` | `{ status: idle\|extracting\|ready\|failed, progress, message, taskId, error }` | 抽帧任务 |
 | `currentFrame` / `selection {start,end}` / `selectionAnchor` | number | 当前帧与区间选择（源顺序帧号） |
 | `frameEditsBySource` | `{ overrides: Record<ms, {adjustments?, effect?}>, skipped: Record<ms, true>, holds: Record<ms, number> }` | 逐帧编辑（源时间键，持久化） |
@@ -262,8 +263,12 @@ export interface FramesProgress { taskId: string; progress: number; message: str
 - 历史/队列“载入参数”用计划内 `startSecs`、`fps`、`videoFilter` 反算源时间。
 
 清理：
-- 更换视频、重置工作区：清空编辑并释放帧目录。
-- 基准参数变化：下次进入逐帧模式或导出前重新抽帧，旧目录释放。
+- 两级新鲜度：完整基准键变化 → 下次进入逐帧模式时重新抽帧；帧号键变化 → 导出/加入队列前（存在作用于当前片段的逐帧内容时）重新抽帧校准。新帧集被采用时释放旧目录，被取代的抽帧结果到达后立即释放。
+- 更换为不同的视频（导入或历史/队列“载入参数”）：清空逐帧修改、释放帧目录，保留的文字图层转为全部帧图层（清除 `frameSpan`）；重新选择同一文件只释放帧集（文件可能已修改），保留逐帧修改与显示范围。
+- 重置工作区：清空编辑并释放帧目录。
+- 逐帧模式中“载入参数”先返回剪辑模式；套用模板只套用文字样式与格式，不改变被锁定的导出预设。
+- 抽帧中、抽帧失败或帧文件丢失时，旧帧集不可浏览也不可编辑：停止逐帧播放与精确渲染，检查器显示对应空状态，导航键与空格不生效。
+- 播放中选区随当前帧收拢，暂停后检查器与编辑作用于画面上的帧。
 
 ### 4.4 Rust 结构（serde 默认值保证旧数据兼容）
 
@@ -336,7 +341,7 @@ RenderPlan { …, #[serde(default)] frame_edits: Option<FrameEdits> }
 | `extract_frames`（async） | 前端→Rust | `plan: RenderPlan`、`taskId: string`（`[A-Za-z0-9_-]{1,64}`，每次抽帧用新的 taskId） | `FrameSetResult`；过程中发 `frames_progress {taskId, progress, message}` | `INVALID_TASK_ID`（格式非法或正在使用）、`INPUT_NOT_FOUND`、`INVALID_TIME_RANGE`、`TOO_MANY_FRAMES`、`TEMP_DIR_UNAVAILABLE`、`FFMPEG_UNAVAILABLE`、`FFMPEG_FAILED`、`CANCELLED`、`NO_FRAMES` |
 | `cancel_render`（既有） | 前端→Rust | `taskId` | — | 既有（`TASK_NOT_FOUND`，见下方抽帧取消语义） |
 | `release_frames`（async） | 前端→Rust | `dir` | `()` | `INVALID_FRAMES_DIR`（不在本实例受管 frames 目录内） |
-| `render_frame_preview`（async） | 前端→Rust | `plan`、`frameIndex` | `data:image/png;base64,…` | `FRAME_OUT_OF_RANGE`、`FFMPEG_FAILED`、`TIMEOUT`（30s），以及与 `render_gif` 相同的计划校验错误（含 `INVALID_FRAME_EDITS`、`FRAME_EDITS_STALE`） |
+| `render_frame_preview`（async） | 前端→Rust | `plan`、`frameIndex`、可选 `taskId`（规则同 `extract_frames`，每次新建） | `data:image/png;base64,…` | `FRAME_OUT_OF_RANGE`、`FFMPEG_FAILED`、`TIMEOUT`（30s）、`CANCELLED`（`cancel_render(taskId)`，取消语义与抽帧相同，含提前取消）、`INVALID_TASK_ID`，以及与 `render_gif` 相同的计划校验错误（含 `INVALID_FRAME_EDITS`、`FRAME_EDITS_STALE`） |
 | `render_gif`（扩展） | 前端→Rust | plan（含 `frameEdits`、`textLayers[].frameRange`） | 既有 `render_*` 事件 | 新增 `INVALID_FRAME_EDITS`、`ALL_FRAMES_SKIPPED`、`FRAME_EDITS_STALE` |
 
 - 抽帧输出：`{instanceRoot}/frames/{taskId}-{seq}/frame_%05d.jpg`，使用 `-fps_mode passthrough -start_number 0 -q:v 2`，文件序号 = 帧号。

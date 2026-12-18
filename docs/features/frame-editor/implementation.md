@@ -1,6 +1,6 @@
 # 详细实现文档：逐帧预览与精修 (frame-editor)
 
-- 状态：implementing
+- 状态：verifying
 - Feature slug：frame-editor
 - 分支：feature/frame-editor（基于 feature/modern-desktop-ui 堆叠，见 §3.1）
 - 负责人：Claude (AI pair programmer)
@@ -215,6 +215,7 @@
 | 退出清理 | Rust 单元 + 集成（ignored） | 导出进行中调用退出钩子；待启动的抽帧 | 钩子返回时输出已删除；之后不再启动任何任务 |
 | 私有临时目录 | Rust 单元（Unix） | 新建、复用、权限放宽、符号链接 | 0700；不可信时改用新目录 |
 | frameMath | Node 单元 | `pnpm test:unit` | 换算、显示顺序、播放序列、区间与坐标换算正确 |
+| 逐帧状态流程 | Node 单元（`tests/frameState.test.ts`，IPC 替身 `tests/support/tauriMock.ts`） | `pnpm test:unit` | 抽帧复用/取代/释放、播放后选区、失败帧集不可编辑、取消跳过的帧数上限、预计帧数下的范围提示、精确渲染取消、STALE 重试、载入参数与模板、无逐帧内容时计划与 UI 分支逐字节一致 |
 | 前端载荷可被 Rust 接收 | Rust 单元 | Playwright 捕获的 plan JSON 夹具反序列化 + 构图 | 成功；字段齐全 |
 | 逐帧交互 | Playwright | 进入逐帧、抽帧进度、选择/Shift 选择、键盘导航、添加文字、画质覆盖、特效、跳过/定格、播放、精确渲染、导出 | 截图与 mock 日志符合预期 |
 | 持久化 | Playwright | 编辑后刷新恢复草稿；历史载入；队列加入 | 逐帧修改完整恢复 |
@@ -245,6 +246,34 @@
   - `pnpm test:unit`：51 项 / 8 组全部通过（时间↔帧号往返、跨度换算与边界容差、显示顺序与文案、播放序列（变速/倒放/定格/跳过）、编辑解析与冲突、计划往返、CSS 与旧实现逐字一致、坐标换算）；
   - `git diff --check`：无输出。
 - 未覆盖：界面组件、`pnpm tauri:dev` 冒烟与真实抽帧/导出（界面阶段完成后执行）。
+
+### 前端自测（界面与修复阶段）
+
+- 日期：2026-12-18
+- 范围：前端界面、E2E 与审查修复，代码至提交 `96eb127`（另含 Rust 精确渲染取消 `7569c18`）。
+- 平台：macOS 27.3，arm64（Apple Silicon）；Node 22.22；pnpm 11.17；rustc / cargo 1.100.0；浏览器验证用 Playwright 驱动的 Chromium，开发服务器端口 1422，Tauri IPC 由 mock 替代，其中 `extract_frames` / `render_frame_preview` 调用真实 sidecar FFmpeg 9.0.2 的基础链。
+- 命令与结果：
+
+| 命令 | 预期 | 实际 |
+| --- | --- | --- |
+| `pnpm install --frozen-lockfile` | 依赖一致 | Already up to date |
+| `pnpm typecheck` | 无错误 | 通过 |
+| `pnpm build` | 构建成功 | 通过（vite，约 2.1 s） |
+| `pnpm test:unit` | 全部通过 | 66 项全部通过（frameMath 51 项 + 状态流程 15 项） |
+| `cargo test`（`CARGO_TARGET_DIR` 同上） | 全部通过 | lib：94 passed，0 failed，23 ignored；main 与 doc-tests 各 0 个 |
+| `cargo test -- --ignored --test-threads=2` | sidecar 测试全部通过 | 23 passed，0 failed，约 22 s（含 5 个以 E2E 捕获计划为夹具的导出测试） |
+| `cargo check --locked` | 无警告 | 通过，无警告 |
+| `git diff --check` | 无输出 | 无输出 |
+
+- 状态流程测试在修复前的代码上运行（暂存 `src/` 修改，模板测试当时尚未加入）：9 项按原缺陷失败（播放后选区、失败帧集仍可编辑 ×2、取消跳过超限、预计帧数误报、精确渲染未取消、STALE 后卡在“正在渲染”、换视频残留显示范围、逐帧模式载入参数），其余 5 项通过；修复后全部通过。
+- E2E（Chromium 浏览器验证）：上一轮 37 项通过；3 项失败/部分通过已处理（见 §8 前端修复阶段）。修复后重走：
+  - 点“逐帧”后直接按空格开始播放，暂停时当前帧与选区均为第 11 帧，“导出时跳过”作用于该帧；
+  - 选中 9–11 帧、拖动“亮度”滑块后按 →：翻到第 12 帧，9–11 帧亮度仍为 0；在滑块上按 Esc 收拢选区；经键盘聚焦的滑块仍用方向键调值；
+  - 精确渲染请求后立即 Esc：mock 日志中 `render_frame_preview` 的 taskId 与随后的 `cancel_render` 一致；
+  - 帧图片加载失败：检查器显示“抽帧失败 / 重新抽帧”，空格不播放；重新抽帧后恢复编辑；
+  - 控制台只有预期的 api.github.com 404。
+- 桌面冒烟（`pnpm tauri:dev`）：（待编排方单独执行后填写）
+- 未覆盖：Windows、Linux；浏览器验证中精确渲染只跑基础链（完整滤镜链由 Rust `frame_preview_equals_the_exported_frame` 覆盖）。
 
 ### Rust 自测（后端阶段）
 
@@ -283,6 +312,7 @@
 ## 6. 已知限制
 
 - 逐帧贴纸、画笔、关键帧动画、撤销/重做不在本次范围。
+- 既有缺陷（不在本分支范围）：内置模板的 `suggestedPresetId`（`large`、`hd`）与 `PRESETS` 的 id 不匹配，套用内置模板从不改变导出预设；自定义模板保存的是正确的预设 id。
 - MP4 原声不随删除/定格剪辑：导出前提示，由用户确认。
 - 精确渲染为调色板量化前的画面（GIF 最终颜色受 256 色调色板影响）。
 - 抽帧上限 600 帧；超过时需缩短片段或降低帧率。
@@ -346,3 +376,18 @@
 - 存为模板：当前图层带显示范围时切换到第一个普通图层并提示；没有普通图层时不打开弹窗。
 - 精确渲染要求帧集对当前全部基准参数新鲜；`FRAME_EDITS_STALE` 时作废帧集并在逐帧模式中重新抽帧。
 - 历史记录：单个导出与队列项都保存实际提交的计划（`outputPath` 改为实际输出文件）；原实现在队列完成时保存的是当时工作区的计划。
+
+前端界面与修复阶段（E2E 与审查后）：
+- 播放中选区随当前帧收拢（设计未规定；原实现暂停后选区仍停在开始播放时的帧，编辑作用于看不见的帧）。
+- 抽帧中、抽帧失败或帧文件丢失时旧帧集不可浏览、不可编辑：`selectionInfo` 为空、导航/播放/编辑无效，抽帧开始与失败时停止逐帧播放与精确渲染。
+- 指针聚焦的控件：滑块上 ←/→/Home/End 翻帧、Esc 收拢选区；分段、标签页与滑块上空格切换逐帧播放（点“逐帧”后可直接按空格）。经键盘聚焦的控件行为不变。
+- 取消跳过会让暂不生效的定格恢复：超过 3600 输出帧时与定格一样拒绝并提示。
+- 只有预计帧数时（帧号键过期），“超出范围”提示与范围徽标按 N + 1 换算，与导出前校准的判断一致。
+- 导出遇到 `FRAME_EDITS_STALE` 重新校准后若因全部跳过或超过帧数上限无法导出，状态置为“导出失败”（原先卡在“正在渲染”）。
+- 历史/队列“载入参数”：逐帧模式中先返回剪辑模式；换到另一个视频时清除保留图层的 `frameSpan`（与导入视频一致）。
+- 逐帧模式中套用模板不套用模板的导出预设（锁定项），只套用文字样式与格式；`applyTemplate(tpl, { keepExportPreset })` 由组件传入锁定状态（templates.ts 层级低于 frames.ts）。
+- `render_frame_preview` 新增可选 `taskId`，前端退出/取代精确渲染时 `cancel_render`（已同步 design §5）；不传时行为不变。
+- 胶片条 `v-memo` 改为按原始值（帧号、URL、可读名称、跳过、当前/选中/视口），编辑时只重渲染内容变化的缩略图。
+- MP4 原声确认文案改为在“素材”中关闭“保留原视频声音”（检查器 Tab 名为“素材”）。
+- “已修改 K 帧”不计逐帧文字（已写入 design §2.1）。
+- 新增 Node 状态测试基础设施：`tests/support/alias-hooks.mjs`（`@/` 与无扩展名导入解析钩子）与 `tests/support/tauriMock.ts`（IPC 替身），无新依赖。
