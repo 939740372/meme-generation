@@ -71,12 +71,12 @@
 
 ## 7. 前端界面
 
-- [ ] `StageToolbar` 模式切换（禁用原因提示：无媒体 / 非桌面端 / 超过 600 帧）
-- [ ] `FrameStage`：当前帧、叠加层拖拽（源像素换算）、CSS 近似、精确渲染层、抽帧进度/失败/目录丢失占位
-- [ ] `FilmStrip`：显示顺序、标记、点击/Shift 选择、自动滚动、懒加载
-- [ ] `FrameTransport`：导航、播放、循环、帧计数、输出帧数/时长
-- [ ] `FrameInspector`：跳过、定格、特效、画质覆盖、该帧文字、精确渲染、清除所选/全部（二次确认）
-- [ ] `TextInspector` 显示范围；`InspectorPanel` “帧”Tab；锁定剪辑参数并提示
+- [x] `StageToolbar` 模式切换（禁用原因提示：无媒体 / 非桌面端 / 超过 600 帧）
+- [x] `FrameStage`：当前帧、叠加层拖拽（源像素换算）、CSS 近似、精确渲染层、抽帧进度/失败/目录丢失占位（浏览器 smoke 已验证除叠加层拖拽外的各项；拖拽待桌面端验证）
+- [x] `FilmStrip`：显示顺序、标记、点击/Shift 选择、自动滚动、懒加载
+- [x] `FrameTransport`：导航、播放、循环、帧计数、输出帧数/时长
+- [x] `FrameInspector`：跳过、定格、特效、画质覆盖、该帧文字、精确渲染、清除所选/全部（二次确认）
+- [x] `TextInspector` 显示范围；`InspectorPanel` “帧”Tab；锁定剪辑参数并提示
 - [x] 键盘：← → Shift+← → Home End 空格 Esc（输入框聚焦时不拦截）——路由在 `state/keyboard.ts`；胶片条随当前帧自动滚动由 `FilmStrip` 负责
 
 ## 8. 测试和验证
