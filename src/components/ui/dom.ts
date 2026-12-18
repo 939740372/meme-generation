@@ -17,6 +17,19 @@ export function getFocusable(root: HTMLElement): HTMLElement[] {
   );
 }
 
+/** 带草稿、失焦/回车时才提交的输入框：UiNumberField 与 UiColorField 的 HEX 输入。 */
+const DRAFT_INPUT_SELECTOR = ".ui-number__input, .ui-color__hex";
+
+/**
+ * 立即提交焦点所在输入框中未提交的编辑（让它失焦，blur 同步触发提交）。
+ * 画布/时间轴拖拽在 pointerdown 上调用 preventDefault()，焦点不会离开输入框；拖拽开始前调用本函数，
+ * 保持“先应用已键入的值，再拖拽”的顺序，避免拖拽后失焦时旧草稿覆盖拖拽结果或写到另一个图层。
+ */
+export function commitFocusedDraft(): void {
+  const active = document.activeElement;
+  if (active instanceof HTMLElement && active.matches(DRAFT_INPUT_SELECTOR)) active.blur();
+}
+
 /** 单个可打印字符且未按修饰键（用于下拉的首字母检索）。 */
 export function isPrintableKey(event: KeyboardEvent): boolean {
   return event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey;

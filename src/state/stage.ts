@@ -1,5 +1,6 @@
 // 预览舞台几何（源视频像素 ↔ 舞台像素换算）与画布内拖拽：文字、贴纸、裁切框。
 import { computed, reactive, ref } from "vue";
+import { commitFocusedDraft } from "@/components/ui/dom";
 import { hexToRgba } from "@/lib/format";
 import type { CanvasTextLayer } from "@/lib/templates";
 import { crop } from "./crop";
@@ -133,6 +134,7 @@ export function updateStageSize(): void {
 
 export function startDragText(layer: CanvasTextLayer, event: PointerEvent): void {
   if (!media.value || !stageRef.value) return;
+  commitFocusedDraft();
   event.preventDefault();
   event.stopPropagation();
   activeLayerId.value = layer.id;
@@ -166,6 +168,7 @@ export function startDragText(layer: CanvasTextLayer, event: PointerEvent): void
 
 export function startDragImage(event: PointerEvent): void {
   if (!media.value || !stageRef.value) return;
+  commitFocusedDraft();
   event.preventDefault();
   event.stopPropagation();
   activeInspectorTab.value = "media";
@@ -198,6 +201,7 @@ export function startDragImage(event: PointerEvent): void {
 
 export function startResizeImage(event: PointerEvent): void {
   if (!media.value || !stageRef.value) return;
+  commitFocusedDraft();
   event.preventDefault();
   event.stopPropagation();
   activeInspectorTab.value = "media";
@@ -250,6 +254,7 @@ export const activeCropHandle = ref<string | null>(null);
 
 export function startDragCrop(event: PointerEvent): void {
   if (!media.value || !stageRef.value) return;
+  commitFocusedDraft();
   event.preventDefault();
   event.stopPropagation();
   activeInspectorTab.value = "canvas";
@@ -286,6 +291,7 @@ export function startDragCrop(event: PointerEvent): void {
 
 export function startResizeCrop(handle: string, event: PointerEvent): void {
   if (!media.value || !stageRef.value) return;
+  commitFocusedDraft();
   event.preventDefault();
   event.stopPropagation();
   activeInspectorTab.value = "canvas";

@@ -145,6 +145,7 @@ function secondsText(value: number): string {
       </div>
 
       <div class="tl-range">
+        <!-- 原 v-model.number + step="0.1"：键入值原样保留（可精确到 0.01 秒，与拖拽一致），step 只影响 ↑↓ 步进 → :snap="false" -->
         <div v-tooltip="'片段开始时间（秒）'" class="tl-time-field">
           <UiNumberField
             v-model="startSecs"
@@ -153,6 +154,7 @@ function secondsText(value: number): string {
             suffix="s"
             :min="0"
             :step="0.1"
+            :snap="false"
             :precision="2"
             :disabled="!media"
             aria-label="片段开始时间（秒）"
@@ -168,6 +170,7 @@ function secondsText(value: number): string {
             :min="0.1"
             :max="mediaDuration || undefined"
             :step="0.1"
+            :snap="false"
             :precision="2"
             :disabled="!media"
             aria-label="片段结束时间（秒）"

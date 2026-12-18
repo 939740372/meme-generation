@@ -1,5 +1,6 @@
 // 截取范围（开始/结束时间）与时间轴拖拽。
 import { computed, ref } from "vue";
+import { commitFocusedDraft } from "@/components/ui/dom";
 import { media } from "./media";
 
 export const startSecs = ref(0);
@@ -25,6 +26,7 @@ export const selectedDurationLabel = computed(() => `${selectedDuration.value.to
 
 export function startDragStartHandle(event: PointerEvent): void {
   if (!timelineTrackRef.value || !media.value) return;
+  commitFocusedDraft();
   event.preventDefault();
   const trackRect = timelineTrackRef.value.getBoundingClientRect();
   const duration = media.value.durationSecs;
@@ -47,6 +49,7 @@ export function startDragStartHandle(event: PointerEvent): void {
 
 export function startDragEndHandle(event: PointerEvent): void {
   if (!timelineTrackRef.value || !media.value) return;
+  commitFocusedDraft();
   event.preventDefault();
   const trackRect = timelineTrackRef.value.getBoundingClientRect();
   const duration = media.value.durationSecs;
@@ -69,6 +72,7 @@ export function startDragEndHandle(event: PointerEvent): void {
 
 export function startDragRange(event: PointerEvent): void {
   if (!timelineTrackRef.value || !media.value) return;
+  commitFocusedDraft();
   event.preventDefault();
   const trackRect = timelineTrackRef.value.getBoundingClientRect();
   const duration = media.value.durationSecs;

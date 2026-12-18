@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, useAttrs, watch, type StyleValue } from "vue";
+import { computed, nextTick, onBeforeUnmount, ref, useAttrs, watch, type StyleValue } from "vue";
 import { ChevronDown, ChevronUp } from "@lucide/vue";
 import { decimalsOf, isComposingEvent, roundTo } from "./dom";
 import type { UiSize } from "./types";
@@ -11,8 +11,10 @@ const props = withDefaults(
     modelValue: number | null | undefined;
     min?: number;
     max?: number;
-    /** 步长：键盘/步进按钮的增量，也是提交时取整的粒度（以 min 为基准）。 */
+    /** 步长：键盘/步进按钮的增量，也是提交时取整的粒度（以 min 为基准，见 snap）。 */
     step?: number;
+    /** 提交时是否按 step 取整，默认 true；false 时只按 precision 取整，step 仅作键盘/步进按钮的增量。 */
+    snap?: boolean;
     /** 显示与提交的小数位；未设置时随 step。 */
     precision?: number;
     /** 前缀（如 "X"、"W"），也可用 #prefix 插槽放图标。 */
@@ -33,6 +35,7 @@ const props = withDefaults(
     min: undefined,
     max: undefined,
     step: 1,
+    snap: true,
     precision: undefined,
     prefix: undefined,
     suffix: undefined,
@@ -84,10 +87,10 @@ function parse(text: string): number | null {
   return Number.isFinite(value) ? value : null;
 }
 
-/** 按 step 取整（以 min 为基准）并钳制到 [min, max]。 */
+/** 按 step 取整（以 min 为基准；snap 为 false 时跳过）并钳制到 [min, max]。 */
 function normalize(value: number): number {
   let next = value;
-  if (props.step > 0) {
+  if (props.step > 0 && props.snap) {
     const base = props.min ?? 0;
     next = base + Math.round((next - base) / props.step) * props.step;
   }
@@ -103,6 +106,11 @@ function emitValue(next: number): void {
   if (next === props.modelValue) return;
   emit("update:modelValue", next);
   emit("change", next);
+  // 父组件可能修正该值（如裁切区域越界时收拢到视频尺寸内）或不接受变化：
+  // 此时 modelValue 不变或变化被上面的监听器视为“编辑中”而跳过，更新后把草稿对齐到父组件的值
+  void nextTick(() => {
+    if (draft.value === format(next)) draft.value = format(props.modelValue);
+  });
 }
 
 /** 提交草稿：非法文本回退到当前值；草稿未被编辑（与当前值的显示文本一致）时不提交，避免仅聚焦/失焦就把值重新对齐到步长。 */
@@ -116,10 +124,19 @@ function commit(): void {
   emitValue(normalize(parsed));
 }
 
+/** 与原生 stepUp()/stepDown() 一致：当前值不在步长网格上（如拖拽得到的 0.61）时，第一步先对齐到该方向上相邻的刻度。 */
 function stepBy(multiplier: number): void {
   if (props.disabled) return;
   const current = parse(draft.value) ?? props.modelValue ?? props.min ?? 0;
-  emitValue(normalize(current + props.step * multiplier));
+  let next = current + props.step * multiplier;
+  if (props.step > 0) {
+    const base = props.min ?? 0;
+    const steps = (current - base) / props.step;
+    if (Math.abs(steps - Math.round(steps)) > 1e-6) {
+      next = base + ((multiplier > 0 ? Math.floor(steps) : Math.ceil(steps)) + multiplier) * props.step;
+    }
+  }
+  emitValue(normalize(next));
 }
 
 watch(
@@ -235,7 +252,11 @@ function startRepeat(direction: 1 | -1, event: PointerEvent): void {
   window.addEventListener("pointercancel", stopRepeat);
 }
 
-onBeforeUnmount(stopRepeat);
+onBeforeUnmount(() => {
+  stopRepeat();
+  // 聚焦时被卸载（如拖拽画布切换了检查器分栏）：WebKit 移除焦点元素时不派发 blur，这里补一次提交
+  if (focused.value) commit();
+});
 
 /** inheritAttrs: false —— class / style 落在外框，其余属性与监听器（如 @focus、title）落在 input 上。 */
 function rootStyle(): StyleValue {
