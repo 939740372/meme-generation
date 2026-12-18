@@ -19,7 +19,7 @@ use tauri::{AppHandle, Emitter, State};
 
 mod frame_edits;
 
-use frame_edits::{FrameEdits, FrameRange};
+use frame_edits::{FrameEdits, FrameRange, NormalizedFrameEdits};
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -794,6 +794,9 @@ fn validate_render_plan(plan: &RenderPlan, media: &MediaInfo) -> CommandResult<(
         return Err(app_error("OUTPUT_DIRECTORY_INVALID", "输出目录不存在或不可用。"));
     }
 
+    // Per-frame edits (signature, indices, holds, text frame ranges).
+    frame_edits::validate_plan_frame_edits(plan, &active_layers)?;
+
     Ok(())
 }
 
@@ -1058,9 +1061,49 @@ fn base_chain(plan: &RenderPlan) -> String {
     chain
 }
 
-/// Filters that run after every overlay: `reverse` for the reverse preset.
-fn post_overlay_filters(plan: &RenderPlan) -> Vec<String> {
+/// Adjustment and colour-effect filters between the base chain and the text
+/// (design §4.5): global adjustments (disabled on overridden frames), one
+/// filter set per override group, then per-frame effects. Without frame edits
+/// this is just the global adjustment chain.
+fn adjustment_and_effect_filters(plan: &RenderPlan, edits: Option<&NormalizedFrameEdits>) -> Vec<String> {
+    let global = plan
+        .image_adjustments
+        .as_ref()
+        .map(image_adjustment_parts)
+        .unwrap_or_default();
+    let Some(edits) = edits else {
+        return global;
+    };
     let mut filters = Vec::new();
+    if edits.override_runs.is_empty() {
+        filters.extend(global);
+    } else {
+        let not_overridden = frame_edits::not_enable_expr(&edits.override_runs);
+        filters.extend(global.iter().map(|part| frame_edits::with_enable(part, &not_overridden)));
+        for group in &edits.adjustment_groups {
+            let in_group = frame_edits::enable_expr(&group.runs);
+            filters.extend(
+                image_adjustment_parts(&group.adjustments)
+                    .iter()
+                    .map(|part| frame_edits::with_enable(part, &in_group)),
+            );
+        }
+    }
+    for group in &edits.effect_groups {
+        filters.push(frame_edits::with_enable(group.filter, &frame_edits::enable_expr(&group.runs)));
+    }
+    filters
+}
+
+/// Filters that run after every overlay: the skip/hold timing chain, then
+/// `reverse` for the reverse preset.
+fn post_overlay_filters(plan: &RenderPlan, edits: Option<&NormalizedFrameEdits>) -> Vec<String> {
+    let mut filters = Vec::new();
+    if let Some(chain) = edits.and_then(|edits| {
+        edits.timing_chain(plan.fps, frame_edits::timing_multiplier(plan.video_filter.as_deref()))
+    }) {
+        filters.push(chain);
+    }
     if video_preset(plan.video_filter.as_deref()) == VideoPreset::Reverse {
         filters.push("reverse".to_string());
     }
@@ -1235,14 +1278,19 @@ fn build_filter_graph_with_font(plan: &RenderPlan, fontfile: Option<&str>) -> St
         .as_ref()
         .map(|img| scale_image_overlay(img, crop_x, crop_y, scale_factor));
     let has_advanced = active_layers.iter().any(|l| l.has_advanced_transform());
-    let post_filters = post_overlay_filters(plan);
+    let edits = plan.frame_edits.as_ref().map(frame_edits::normalize_frame_edits);
+    // Frame ranges only mean something relative to a frame set.
+    let text_enable = |layer: &TextOverlay| {
+        edits
+            .as_ref()
+            .and_then(|edits| frame_edits::range_enable(layer.frame_range.as_ref(), edits.frame_count))
+    };
+    let post_filters = post_overlay_filters(plan, edits.as_ref());
 
     let mut source = base_chain(plan);
-    if let Some(adj) = &plan.image_adjustments {
-        for part in image_adjustment_parts(adj) {
-            source.push(',');
-            source.push_str(&part);
-        }
+    for filter in adjustment_and_effect_filters(plan, edits.as_ref()) {
+        source.push(',');
+        source.push_str(&filter);
     }
 
     if !has_advanced {
@@ -1253,7 +1301,7 @@ fn build_filter_graph_with_font(plan: &RenderPlan, fontfile: Option<&str>) -> St
                 &text.text,
                 fontfile,
                 DtAnchor::At(text.x, text.y),
-                None,
+                text_enable(text).as_deref(),
             ));
         }
 
@@ -1295,12 +1343,13 @@ fn build_filter_graph_with_font(plan: &RenderPlan, fontfile: Option<&str>) -> St
 
         for (layer_idx, text) in active_layers.iter().enumerate() {
             let layer_no = layer_idx + 1;
+            let enable = text_enable(text);
             if !text.has_advanced_transform() {
                 let next_stream = format!("[v_{}]", layer_no);
                 graph_parts.push(format!(
                     "{}{}{}",
                     current_stream,
-                    drawtext_filter(text, &text.text, fontfile, DtAnchor::At(text.x, text.y), None),
+                    drawtext_filter(text, &text.text, fontfile, DtAnchor::At(text.x, text.y), enable.as_deref()),
                     next_stream
                 ));
                 current_stream = next_stream;
@@ -1325,7 +1374,7 @@ fn build_filter_graph_with_font(plan: &RenderPlan, fontfile: Option<&str>) -> St
                 graph_parts.push(format!("{}{}", pad_chain, pad_label));
                 let cx = text.x as f64 + est_w as f64 / 2.0;
                 let cy = text.y as f64 + est_h as f64 / 2.0;
-                graph_parts.push(pad_overlay(&current_stream, &pad_label, cx, cy, None, &next_stream));
+                graph_parts.push(pad_overlay(&current_stream, &pad_label, cx, cy, enable.as_deref(), &next_stream));
                 current_stream = next_stream;
             } else {
                 // Arc curvature layer: one rotated pad per visible character
@@ -1364,7 +1413,14 @@ fn build_filter_graph_with_font(plan: &RenderPlan, fontfile: Option<&str>) -> St
                     let pad_label = format!("[tc_{}_{}]", layer_no, char_idx);
                     let next_stream = format!("[v_{}_{}]", layer_no, char_idx);
                     graph_parts.push(format!("{}{}", pad_chain, pad_label));
-                    graph_parts.push(pad_overlay(&current_stream, &pad_label, char_cx, char_cy, None, &next_stream));
+                    graph_parts.push(pad_overlay(
+                        &current_stream,
+                        &pad_label,
+                        char_cx,
+                        char_cy,
+                        enable.as_deref(),
+                        &next_stream,
+                    ));
                     current_stream = next_stream;
                 }
             }
@@ -2338,6 +2394,7 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frame_edits::{FrameHold, FrameOverride};
 
     #[test]
     fn parses_fractional_frame_rate() {
@@ -3618,5 +3675,463 @@ mod tests {
             validate_render_plan(&too_many, &media).expect_err("17 layers").code,
             "INVALID_TEXT_LAYERS"
         );
+    }
+
+    fn frame_set(frame_count: u32) -> FrameEdits {
+        FrameEdits {
+            frame_count,
+            signature: "v1:test".to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn ranged(mut layer: TextOverlay, start: u32, end: u32) -> TextOverlay {
+        layer.frame_range = Some(FrameRange { start, end });
+        layer
+    }
+
+    fn rotated_text() -> TextOverlay {
+        // Source pixels; scaled by 0.5 to size 28 at (40, 50): pad 232x204 centered at (68, 64).
+        TextOverlay {
+            text: "旋转".to_string(),
+            x: 80,
+            y: 100,
+            size: 56,
+            color: "#FFFF00".to_string(),
+            rotation: Some(45),
+            ..Default::default()
+        }
+    }
+
+    fn arc_text() -> TextOverlay {
+        TextOverlay {
+            text: "高 能".to_string(),
+            x: 80,
+            y: 100,
+            size: 40,
+            color: "#FF0000".to_string(),
+            arc_radius: Some(50),
+            ..Default::default()
+        }
+    }
+
+    const GIF_TAIL: &str = "split[gif][palette];[palette]tpad=stop=1:stop_mode=add:color=black,palettegen=stats_mode=diff[p];[gif][p]paletteuse=dither=sierra2_4a[vout]";
+    const QUOTE_DRAWTEXT: &str = "drawtext=fontfile='/fonts/Test Sans.ttf':expansion=none:text='it\\'\\''s 100%':fontcolor=0xffffff:fontsize=24:x=20:y=30:borderw=1:bordercolor=0x000000:box=0";
+
+    #[test]
+    fn renders_global_and_override_adjustments_per_frame() {
+        let contrast = ImageAdjustments {
+            contrast: Some(20),
+            ..Default::default()
+        };
+        let edits = FrameEdits {
+            overrides: vec![
+                FrameOverride {
+                    frame: 3,
+                    adjustments: Some(contrast.clone()),
+                    effect: None,
+                },
+                FrameOverride {
+                    frame: 2,
+                    adjustments: Some(contrast),
+                    effect: None,
+                },
+                // Neutral override: frame 9 simply drops the global adjustments.
+                FrameOverride {
+                    frame: 9,
+                    adjustments: Some(ImageAdjustments::default()),
+                    effect: None,
+                },
+            ],
+            ..frame_set(20)
+        };
+        let plan = RenderPlan {
+            image_adjustments: Some(ImageAdjustments {
+                brightness: Some(40),
+                vignette: Some(true),
+                ..Default::default()
+            }),
+            frame_edits: Some(edits),
+            ..small_plan("output.gif")
+        };
+        assert_eq!(
+            graph_with_test_font(&plan),
+            format!(
+                "[0:v]scale=320:-1:flags=lanczos,fps=10,\
+                 eq=brightness=0.200:enable='not(between(n,2,3)+between(n,9,9))',\
+                 vignette=PI/4:enable='not(between(n,2,3)+between(n,9,9))',\
+                 eq=contrast=1.20:enable='between(n,2,3)'[base];[base]{GIF_TAIL}"
+            )
+        );
+    }
+
+    #[test]
+    fn renders_per_frame_effects_on_top_of_global_adjustments() {
+        let effect = |frame: u32, key: &str| FrameOverride {
+            frame,
+            adjustments: None,
+            effect: Some(key.to_string()),
+        };
+        let plan = RenderPlan {
+            image_adjustments: Some(ImageAdjustments {
+                brightness: Some(40),
+                ..Default::default()
+            }),
+            frame_edits: Some(FrameEdits {
+                overrides: vec![effect(5, "invert"), effect(6, "grayscale"), effect(7, "grayscale")],
+                ..frame_set(20)
+            }),
+            ..small_plan("output.mp4")
+        };
+        // Effects alone do not disable the global adjustments.
+        assert_eq!(
+            graph_with_test_font(&plan),
+            "[0:v]scale=320:-2:flags=lanczos,fps=10,eq=brightness=0.200,\
+             hue=s=0:enable='between(n,6,7)',negate=enable='between(n,5,5)',format=yuv420p[vout]"
+        );
+    }
+
+    #[test]
+    fn renders_text_frame_ranges_in_simple_path() {
+        let plan = RenderPlan {
+            text_layers: Some(vec![ranged(quote_text(), 2, 4), ranged(quote_text(), 0, 19)]),
+            frame_edits: Some(frame_set(20)),
+            ..small_plan("output.gif")
+        };
+        // A range covering the whole frame set gets no enable.
+        assert_eq!(
+            graph_with_test_font(&plan),
+            format!(
+                "[0:v]scale=320:-1:flags=lanczos,fps=10,\
+                 {QUOTE_DRAWTEXT}:enable='between(n,2,4)',{QUOTE_DRAWTEXT}[base];[base]{GIF_TAIL}"
+            )
+        );
+
+        // Without a frame set the range is ignored (validation rejects such plans).
+        let no_set = RenderPlan {
+            frame_edits: None,
+            ..plan.clone()
+        };
+        assert!(!graph_with_test_font(&no_set).contains("enable="));
+    }
+
+    #[test]
+    fn renders_text_frame_ranges_on_every_pad_overlay() {
+        let rotated = RenderPlan {
+            text_layers: Some(vec![ranged(rotated_text(), 2, 4)]),
+            frame_edits: Some(frame_set(20)),
+            ..small_plan("output.webp")
+        };
+        assert_eq!(
+            graph_with_test_font(&rotated),
+            "[0:v]scale=320:-1:flags=lanczos,fps=10[v0];\
+             color=c=black@0.0:s=232x204:d=2.00,format=rgba,\
+             drawtext=fontfile='/fonts/Test Sans.ttf':expansion=none:text='旋转':fontcolor=0xFFFF00:fontsize=28:x=(w-text_w)/2:y=(h-text_h)/2:box=0,\
+             rotate=45*PI/180:c=none:ow=rotw(45*PI/180):oh=roth(45*PI/180)[t_1];\
+             [v0][t_1]overlay=68-w/2:64-h/2:eof_action=pass:enable='between(n,2,4)'[v_1];[v_1]null[vout]"
+        );
+
+        let arc = RenderPlan {
+            text_layers: Some(vec![ranged(quote_text(), 0, 9), ranged(arc_text(), 10, 19)]),
+            frame_edits: Some(frame_set(20)),
+            ..small_plan("output.gif")
+        };
+        assert_eq!(
+            graph_with_test_font(&arc),
+            format!(
+                "[0:v]scale=320:-1:flags=lanczos,fps=10[v0];\
+                 [v0]{QUOTE_DRAWTEXT}:enable='between(n,0,9)'[v_1];\
+                 color=c=black@0.0:s=80x80:d=2.00,format=rgba,\
+                 drawtext=fontfile='/fonts/Test Sans.ttf':expansion=none:text='高':fontcolor=0xFF0000:fontsize=20:x=(w-text_w)/2:y=(h-text_h)/2:box=0,\
+                 rotate=-17.5*PI/180:c=none:ow=rotw(-17.5*PI/180):oh=roth(-17.5*PI/180)[tc_2_0];\
+                 [v_1][tc_2_0]overlay=41-w/2:66-h/2:eof_action=pass:enable='between(n,10,19)'[v_2_0];\
+                 color=c=black@0.0:s=80x80:d=2.00,format=rgba,\
+                 drawtext=fontfile='/fonts/Test Sans.ttf':expansion=none:text='能':fontcolor=0xFF0000:fontsize=20:x=(w-text_w)/2:y=(h-text_h)/2:box=0,\
+                 rotate=17.5*PI/180:c=none:ow=rotw(17.5*PI/180):oh=roth(17.5*PI/180)[tc_2_2];\
+                 [v_2_0][tc_2_2]overlay=91-w/2:66-h/2:eof_action=pass:enable='between(n,10,19)'[v_2_2];\
+                 [v_2_2]{GIF_TAIL}"
+            )
+        );
+    }
+
+    #[test]
+    fn renders_skip_and_hold_timing_chains() {
+        let timed = |output: &str, skipped: Vec<u32>, holds: Vec<FrameHold>| RenderPlan {
+            frame_edits: Some(FrameEdits {
+                skipped_frames: skipped,
+                holds,
+                ..frame_set(20)
+            }),
+            ..small_plan(output)
+        };
+        let hold = |frame: u32, repeat: u32| FrameHold { frame, repeat };
+
+        assert_eq!(
+            graph_with_test_font(&timed("output.webp", vec![1, 0], vec![])),
+            "[0:v]scale=320:-1:flags=lanczos,fps=10,\
+             select='not(between(n,0,1))',settb=1/10,setpts='(N)*1',fps=10[vout]"
+        );
+        assert_eq!(
+            graph_with_test_font(&timed("output.gif", vec![], vec![hold(5, 3)])),
+            format!(
+                "[0:v]scale=320:-1:flags=lanczos,fps=10,\
+                 settb=1/10,setpts='(N+gte(N,6)*2)*1',fps=10[base];[base]{GIF_TAIL}"
+            )
+        );
+        assert_eq!(
+            graph_with_test_font(&timed("output.mp4", vec![], vec![hold(19, 5)])),
+            "[0:v]scale=320:-2:flags=lanczos,fps=10,\
+             settb=1/10,setpts='(N)*1',fps=10,tpad=stop_mode=clone:stop=4,format=yuv420p[vout]"
+        );
+        // Source 17 is the last kept frame once 18-19 are skipped (K' = 15 of 16).
+        assert_eq!(
+            graph_with_test_font(&timed("output.avif", vec![3, 7, 18, 19], vec![hold(5, 2), hold(17, 3)])),
+            "[0:v]scale=320:-2:flags=lanczos,fps=10,\
+             select='not(between(n,3,3)+between(n,7,7)+between(n,18,19))',settb=1/10,\
+             setpts='(N+gte(N,5)*1)*1',fps=10,tpad=stop_mode=clone:stop=2,format=yuv420p[vout]"
+        );
+    }
+
+    #[test]
+    fn renders_timing_chain_with_speed_presets() {
+        let timed = |output: &str, preset: &str, edits: FrameEdits| RenderPlan {
+            video_filter: Some(preset.to_string()),
+            frame_edits: Some(edits),
+            ..small_plan(output)
+        };
+        let skip3_hold5 = |frame_count: u32| FrameEdits {
+            skipped_frames: vec![3],
+            holds: vec![FrameHold { frame: 5, repeat: 2 }],
+            ..frame_set(frame_count)
+        };
+        let skip0_hold_last = |frame_count: u32| FrameEdits {
+            skipped_frames: vec![0],
+            holds: vec![
+                FrameHold {
+                    frame: frame_count - 1,
+                    repeat: 3,
+                },
+                FrameHold { frame: 2, repeat: 2 },
+            ],
+            ..frame_set(frame_count)
+        };
+
+        // fast2x samples at F/2 before fps (10 frames for 2 s @ 10 fps); M = 1.
+        assert_eq!(
+            graph_with_test_font(&timed("output.gif", "fast2x", skip3_hold5(10))),
+            format!(
+                "[0:v]scale=320:-1:flags=lanczos,setpts=0.5*PTS,fps=10,\
+                 select='not(between(n,3,3))',settb=1/10,setpts='(N+gte(N,5)*1)*1',fps=10[base];[base]{GIF_TAIL}"
+            )
+        );
+        assert_eq!(
+            graph_with_test_font(&timed("output.webp", "fast2x", skip0_hold_last(10))),
+            "[0:v]scale=320:-1:flags=lanczos,setpts=0.5*PTS,fps=10,\
+             select='not(between(n,0,0))',settb=1/10,setpts='(N+gte(N,2)*1)*1',fps=10,tpad=stop_mode=clone:stop=2[vout]"
+        );
+        // slow05x frames sit on a 2/F grid: M = 2 and fps=F/2.
+        assert_eq!(
+            graph_with_test_font(&timed("output.gif", "slow05x", skip3_hold5(20))),
+            format!(
+                "[0:v]scale=320:-1:flags=lanczos,fps=10,setpts=2.0*PTS,\
+                 select='not(between(n,3,3))',settb=1/10,setpts='(N+gte(N,5)*1)*2',fps=10/2[base];[base]{GIF_TAIL}"
+            )
+        );
+        assert_eq!(
+            graph_with_test_font(&timed("output.webp", "slow05x", skip0_hold_last(20))),
+            "[0:v]scale=320:-1:flags=lanczos,fps=10,setpts=2.0*PTS,\
+             select='not(between(n,0,0))',settb=1/10,setpts='(N+gte(N,2)*1)*2',fps=10/2,tpad=stop_mode=clone:stop=2[vout]"
+        );
+        // reverse runs after the timing chain; colour presets stay in the base chain.
+        assert_eq!(
+            graph_with_test_font(&timed("output.gif", "reverse", skip3_hold5(20))),
+            format!(
+                "[0:v]scale=320:-1:flags=lanczos,fps=10,\
+                 select='not(between(n,3,3))',settb=1/10,setpts='(N+gte(N,5)*1)*1',fps=10,reverse[base];[base]{GIF_TAIL}"
+            )
+        );
+        assert_eq!(
+            graph_with_test_font(&timed("output.webp", "reverse", skip0_hold_last(20))),
+            "[0:v]scale=320:-1:flags=lanczos,fps=10,\
+             select='not(between(n,0,0))',settb=1/10,setpts='(N+gte(N,2)*1)*1',fps=10,tpad=stop_mode=clone:stop=2,reverse[vout]"
+        );
+        assert_eq!(
+            graph_with_test_font(&timed("output.gif", "invert", skip3_hold5(20))),
+            format!(
+                "[0:v]scale=320:-1:flags=lanczos,fps=10,negate,\
+                 select='not(between(n,3,3))',settb=1/10,setpts='(N+gte(N,5)*1)*1',fps=10[base];[base]{GIF_TAIL}"
+            )
+        );
+    }
+
+    #[test]
+    fn reverse_runs_after_text_sticker_and_timing() {
+        let plan = RenderPlan {
+            video_filter: Some("reverse".to_string()),
+            image_overlay: Some(sticker()),
+            text_layers: Some(vec![ranged(quote_text(), 1, 2)]),
+            frame_edits: Some(FrameEdits {
+                skipped_frames: vec![3],
+                holds: vec![FrameHold { frame: 5, repeat: 2 }],
+                ..frame_set(20)
+            }),
+            ..small_plan("output.gif")
+        };
+        assert_eq!(
+            graph_with_test_font(&plan),
+            format!(
+                "[0:v]scale=320:-1:flags=lanczos,fps=10,{QUOTE_DRAWTEXT}:enable='between(n,1,2)'[base];\
+                 [1:v]scale=80:-1:flags=lanczos[sticker];[base][sticker]overlay=50:50:eof_action=pass,\
+                 select='not(between(n,3,3))',settb=1/10,setpts='(N+gte(N,5)*1)*1',fps=10,reverse[composed];\
+                 [composed]{GIF_TAIL}"
+            )
+        );
+    }
+
+    #[test]
+    fn timing_chain_precedes_every_format_tail() {
+        let timing = FrameEdits {
+            skipped_frames: vec![3],
+            holds: vec![FrameHold { frame: 5, repeat: 2 }],
+            ..frame_set(20)
+        };
+        let chain = "select='not(between(n,3,3))',settb=1/10,setpts='(N+gte(N,5)*1)*1',fps=10";
+        let pad = "color=c=black@0.0:s=232x204:d=2.00,format=rgba,\
+                   drawtext=fontfile='/fonts/Test Sans.ttf':expansion=none:text='旋转':fontcolor=0xFFFF00:fontsize=28:x=(w-text_w)/2:y=(h-text_h)/2:box=0,\
+                   rotate=45*PI/180:c=none:ow=rotw(45*PI/180):oh=roth(45*PI/180)[t_1];\
+                   [v0][t_1]overlay=68-w/2:64-h/2:eof_action=pass[v_1]";
+        let overlay = "[1:v]scale=80:-1:flags=lanczos[sticker];[base][sticker]overlay=50:50:eof_action=pass";
+        let cases = [
+            (
+                "output.webp",
+                format!("[0:v]scale=320:-1:flags=lanczos,fps=10[v0];{pad};[v_1]{chain},null[vout]"),
+                format!("[0:v]scale=320:-1:flags=lanczos,fps=10[base];{overlay},{chain}[vout]"),
+            ),
+            (
+                "output.gif",
+                format!("[0:v]scale=320:-1:flags=lanczos,fps=10[v0];{pad};[v_1]{chain},{GIF_TAIL}"),
+                format!("[0:v]scale=320:-1:flags=lanczos,fps=10[base];{overlay},{chain}[composed];[composed]{GIF_TAIL}"),
+            ),
+            (
+                "output.mp4",
+                format!("[0:v]scale=320:-2:flags=lanczos,fps=10[v0];{pad};[v_1]{chain},format=yuv420p[vout]"),
+                format!("[0:v]scale=320:-2:flags=lanczos,fps=10[base];{overlay},{chain},format=yuv420p[vout]"),
+            ),
+            (
+                "output.avif",
+                format!("[0:v]scale=320:-2:flags=lanczos,fps=10[v0];{pad};[v_1]{chain},format=yuv420p[vout]"),
+                format!("[0:v]scale=320:-2:flags=lanczos,fps=10[base];{overlay},{chain},format=yuv420p[vout]"),
+            ),
+        ];
+        for (output, advanced, simple) in cases {
+            let advanced_plan = RenderPlan {
+                text_layers: Some(vec![rotated_text()]),
+                frame_edits: Some(timing.clone()),
+                ..small_plan(output)
+            };
+            assert_eq!(graph_with_test_font(&advanced_plan), advanced, "{output} advanced");
+            let simple_plan = RenderPlan {
+                image_overlay: Some(sticker()),
+                frame_edits: Some(timing.clone()),
+                ..small_plan(output)
+            };
+            assert_eq!(graph_with_test_font(&simple_plan), simple, "{output} simple");
+        }
+    }
+
+    #[test]
+    fn frame_set_without_edits_keeps_graph_identical() {
+        let layer_sets = [
+            vec![quote_text()],
+            vec![quote_text(), rotated_text()],
+            vec![arc_text(), quote_text()],
+        ];
+        for output in ["output.gif", "output.webp", "output.avif", "output.mp4"] {
+            for preset in [None, Some("fast2x"), Some("slow05x"), Some("reverse"), Some("vintage")] {
+                for layers in &layer_sets {
+                    let plain = RenderPlan {
+                        video_filter: preset.map(str::to_string),
+                        text_layers: Some(layers.clone()),
+                        image_overlay: Some(sticker()),
+                        image_adjustments: Some(ImageAdjustments {
+                            hue: Some(30),
+                            ..Default::default()
+                        }),
+                        ..small_plan(output)
+                    };
+                    let with_empty_set = RenderPlan {
+                        // Full-range text and an effect-free, adjustment-free override.
+                        text_layers: Some(layers.iter().cloned().map(|layer| ranged(layer, 0, 19)).collect()),
+                        frame_edits: Some(FrameEdits {
+                            overrides: vec![FrameOverride {
+                                frame: 4,
+                                adjustments: None,
+                                effect: Some("none".to_string()),
+                            }],
+                            ..frame_set(20)
+                        }),
+                        ..plain.clone()
+                    };
+                    assert_eq!(
+                        graph_with_test_font(&with_empty_set),
+                        graph_with_test_font(&plain),
+                        "{output} {preset:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn validate_render_plan_checks_frame_edits() {
+        let input = env::temp_dir().join(format!("meme-validate-frame-edits-{}.mp4", std::process::id()));
+        fs::write(&input, b"frame set source").expect("write input");
+        let media = MediaInfo {
+            path: input.to_string_lossy().to_string(),
+            file_name: "input.mp4".to_string(),
+            format: "mov,mp4,m4a,3gp,3g2,mj2".to_string(),
+            duration_secs: 5.0,
+            width: 640,
+            height: 360,
+            fps: 30.0,
+            has_audio: false,
+        };
+        let plan = RenderPlan {
+            input_path: input.to_string_lossy().to_string(),
+            output_path: env::temp_dir().join("test_frame_edits.gif").to_string_lossy().to_string(),
+            text_layers: Some(vec![ranged(quote_text(), 2, 4)]),
+            ..small_plan("output.gif")
+        };
+        let signature = frame_edits::plan_frame_signature(&plan).expect("signature");
+        let valid = RenderPlan {
+            frame_edits: Some(FrameEdits {
+                frame_count: 20,
+                signature,
+                skipped_frames: vec![0],
+                ..Default::default()
+            }),
+            ..plan.clone()
+        };
+        let code = |plan: &RenderPlan| validate_render_plan(plan, &media).err().map(|error| error.code);
+
+        assert_eq!(code(&valid), None);
+        // Text frame ranges need a frame set.
+        assert_eq!(code(&plan).as_deref(), Some("INVALID_FRAME_EDITS"));
+        // Another start time is another frame set.
+        let stale = RenderPlan {
+            start_secs: 0.5,
+            ..valid.clone()
+        };
+        assert_eq!(code(&stale).as_deref(), Some("FRAME_EDITS_STALE"));
+        let mut all_skipped = valid.clone();
+        if let Some(edits) = all_skipped.frame_edits.as_mut() {
+            edits.skipped_frames = (0..20).collect();
+        }
+        assert_eq!(code(&all_skipped).as_deref(), Some("ALL_FRAMES_SKIPPED"));
+        let mut out_of_range = valid.clone();
+        out_of_range.text_layers = Some(vec![ranged(quote_text(), 2, 20)]);
+        assert_eq!(code(&out_of_range).as_deref(), Some("INVALID_FRAME_EDITS"));
+
+        let _ = fs::remove_file(&input);
     }
 }

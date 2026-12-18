@@ -122,7 +122,8 @@ pub(crate) struct NormalizedFrameEdits {
     pub(crate) adjustment_groups: Vec<AdjustmentGroup>,
     /// One group per used effect, in canonical effect order.
     pub(crate) effect_groups: Vec<EffectGroup>,
-    pub(crate) skipped_runs: Vec<(u32, u32)>,
+    /// Sorted unique skipped frames.
+    pub(crate) skipped: Vec<u32>,
     /// Holds on kept frames, sorted by frame.
     pub(crate) holds: Vec<NormalizedHold>,
     /// Frames left after skipping.
@@ -134,7 +135,8 @@ pub(crate) struct NormalizedFrameEdits {
 impl NormalizedFrameEdits {
     /// Skip/hold chain for this edit set (see `timing_chain`).
     pub(crate) fn timing_chain(&self, fps: u32, m: u32) -> Option<String> {
-        build_timing_chain(fps, m, self.kept_frames, &self.skipped_runs, &self.holds)
+        let holds: Vec<(u32, u32)> = self.holds.iter().map(|hold| (hold.frame, hold.repeat)).collect();
+        timing_chain(fps, m, self.frame_count, &self.skipped, &holds)
     }
 }
 
@@ -494,7 +496,7 @@ pub(crate) fn normalize_frame_edits(edits: &FrameEdits) -> NormalizedFrameEdits 
                 runs: merge_runs(&frames),
             })
             .collect(),
-        skipped_runs: merge_runs(&skipped),
+        skipped,
         holds,
         kept_frames,
         output_frames,
@@ -950,7 +952,7 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(normalized.skipped_runs, vec![(3, 3), (7, 7)]);
+        assert_eq!(normalized.skipped, vec![3, 7]);
         assert_eq!(
             normalized.holds,
             vec![
