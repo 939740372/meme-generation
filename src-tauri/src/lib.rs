@@ -965,7 +965,8 @@ enum VideoPreset {
     /// `setpts=0.5*PTS` before `fps`: samples every other source frame. After
     /// `fps` it produced fractional PTS and the CLI dropped frames (B1).
     Fast2x,
-    /// `setpts=2.0*PTS` after `fps`: every frame lasts 2/F.
+    /// `setpts=2.0*PTS` after `fps`: every frame lasts 2/F. After the overlays,
+    /// `fps=F/2` (or the timing chain's `fps=F/2`) sets the matching frame rate.
     Slow05x,
     /// `reverse` after overlays and timing edits, so frame indices stay in
     /// source order.
@@ -1160,16 +1161,23 @@ fn adjustment_and_effect_filters(plan: &RenderPlan, edits: Option<&NormalizedFra
     filters
 }
 
-/// Filters that run after every overlay: the skip/hold timing chain, then
-/// `reverse` for the reverse preset.
+/// Filters that run after every overlay: the skip/hold timing chain (it ends
+/// with `fps=F/M`), or `fps=F/2` for slow05x without one, then `reverse` for
+/// the reverse preset.
 fn post_overlay_filters(plan: &RenderPlan, edits: Option<&NormalizedFrameEdits>) -> Vec<String> {
     let mut filters = Vec::new();
-    if let Some(chain) = edits.and_then(|edits| {
+    let preset = video_preset(plan.video_filter.as_deref());
+    match edits.and_then(|edits| {
         edits.timing_chain(plan.fps, frame_edits::timing_multiplier(plan.video_filter.as_deref()))
     }) {
-        filters.push(chain);
+        Some(chain) => filters.push(chain),
+        // `setpts=2.0*PTS` keeps the stream's frame rate at F: the AVIF encoder
+        // then writes 1/F per frame (normal speed) and the other formats give
+        // the last frame only 1/F. `fps=F/2` declares the real rate.
+        None if preset == VideoPreset::Slow05x => filters.push(format!("fps={}/2", plan.fps)),
+        None => {}
     }
-    if video_preset(plan.video_filter.as_deref()) == VideoPreset::Reverse {
+    if preset == VideoPreset::Reverse {
         filters.push("reverse".to_string());
     }
     filters
@@ -3854,8 +3862,21 @@ mod tests {
         );
         assert_eq!(
             graph_with_test_font(&with_preset("output.mp4", "slow05x")),
-            "[0:v]scale=320:-2:flags=lanczos,fps=10,setpts=2.0*PTS,format=yuv420p[vout]"
+            "[0:v]scale=320:-2:flags=lanczos,fps=10,setpts=2.0*PTS,fps=10/2,format=yuv420p[vout]"
         );
+        // After text and sticker overlays, before the format tail.
+        let slow_gif = RenderPlan {
+            text_layers: Some(vec![quote_text()]),
+            image_overlay: Some(sticker()),
+            ..with_preset("output.gif", "slow05x")
+        };
+        assert!(graph_with_test_font(&slow_gif)
+            .contains("[base][sticker]overlay=50:50:eof_action=pass,fps=10/2[composed];[composed]split[gif][palette]"));
+        let slow_webp = RenderPlan {
+            text_layers: Some(vec![TextOverlay { rotation: Some(15), ..quote_text() }]),
+            ..with_preset("output.webp", "slow05x")
+        };
+        assert!(graph_with_test_font(&slow_webp).ends_with(":eof_action=pass[v_1];[v_1]fps=10/2,null[vout]"));
         assert_eq!(
             graph_with_test_font(&with_preset("output.avif", " Grayscale ")),
             "[0:v]scale=320:-2:flags=lanczos,fps=10,hue=s=0,format=yuv420p[vout]"
