@@ -1,6 +1,6 @@
 # 设计文档：现代化桌面客户端 UI 重构 (modern-desktop-ui)
 
-- 状态：implementing
+- 状态：ready-to-merge
 - Feature slug：modern-desktop-ui
 - 分支：feature/modern-desktop-ui
 - 负责人：Claude (AI pair programmer)
@@ -238,20 +238,22 @@
 | --- | --- | --- |
 | 0 | `src/lib/catalog.ts` | 纯常量与类型：`TaskStatus`、`InspectorTab`、`DrawerTab`、`ExportPreset/PRESETS`、`VideoFilterKey/VIDEO_FILTERS`、`AdjustmentPreset/ADJUSTMENT_PRESETS` |
 | 0 | `src/lib/format.ts` | 纯函数：`hexToRgba`、`formatBytes`、`formatRelativeTime`、`basenameWithoutExtension`、`readableError`、`getSfxCategoryLabel`、`getCategoryLabel` 等 |
-| 1 | `state/ui.ts` | toast、素材面板（`isDrawerOpen/drawerTab/toggleDrawerTab/open*Drawer`）、检查器 Tab、折叠开关、弹窗开关、`exportResultDismissed` |
+| 1 | `state/ui.ts` | toast（含语气 `toastTone`）、素材面板（`isDrawerOpen/drawerTab/toggleDrawerTab/open*Drawer`）、检查器 Tab、折叠开关、弹窗开关、`exportResultDismissed` |
 | 1 | `state/session.ts` | `restoreGuard`、`status/progress/statusMessage/errorMessage/taskId/outputBytes`、`isBusy`、`statusLabel`、`isDesktop` |
-| 2 | `state/media.ts`、`state/appInfo.ts` | 媒体信息；版本与更新检查 |
-| 3 | `state/timeline.ts`、`state/crop.ts`、`state/exportSettings.ts` | 截取范围；裁切；格式/预设/尺寸/帧率/路径/硬件加速 |
-| 4 | `state/effects.ts`、`state/textLayers.ts`、`state/sticker.ts`、`state/audio.ts` | 滤镜与画质；文字图层及代理 computed；贴纸；BGM/音效 |
-| 5 | `state/playback.ts`、`state/stage.ts` | 视频播放/抽帧降级；舞台几何与拖拽 |
+| 1 | `state/media.ts` | 媒体信息 |
+| 2 | `state/appInfo.ts`、`state/exportSettings.ts`、`state/crop.ts`、`state/timeline.ts`、`state/textLayers.ts`、`state/sticker.ts` | 版本与更新检查；格式/预设/尺寸/帧率/路径/硬件加速与 `chooseOutput`；裁切；截取范围与时间轴拖拽；文字图层及代理 computed；贴纸（含 `chooseImage/clearImage`） |
+| 3 | `state/effects.ts`、`state/audio.ts`、`state/templates.ts` | 滤镜与画质；BGM/音效；模板 |
+| 4 | `state/playback.ts`、`state/stage.ts` | 视频播放/抽帧降级；舞台几何、裁切框显示换算与画布拖拽 |
+| 5 | `state/keyboard.ts`、`state/drafts.ts` | 全局快捷键（Esc / 空格）与焦点来源跟踪；草稿自动保存/恢复，`installDraftAutosave()` 在 App setup 中调用（避免导入期求值 36 个 watch 源） |
 | 6 | `state/workspace.ts` | `buildRenderPlan`、`canRender`、`applyMediaDefaults`、`chooseVideo`、`resetWorkspace`、草稿/计划快照编解码 |
-| 7 | `state/history.ts`、`state/templates.ts` | 导出历史；模板 |
+| 7 | `state/history.ts` | 导出历史（存储键与上限为模块私有常量） |
 | 8 | `state/queue.ts` | 批量队列 |
 | 9 | `state/render.ts` | `startRender/stopRender`、桌面事件订阅 |
-| 10 | `state/drafts.ts` | 草稿自动保存/恢复；`installDraftAutosave()` 在 App setup 中调用（避免导入期求值 36 个 watch 源） |
 | — | `state/index.ts` | 桶文件，组件统一 `import { … } from "@/state"` |
 
-模板 ref：`stageRef / timelineTrackRef / previewVideoRef / templateNameInputRef` 为模块级 `ref<HTMLElement | null>`，组件通过函数 ref 赋值（`:ref="(el) => (stageRef = el as HTMLElement | null)"` 等价写法）以避免依赖字符串 ref 与导入绑定的编译细节。
+层号表示依赖深度：每个模块只依赖层号更小的模块，导入关系无环。状态层仅从控件库导入不依赖 `.vue` 的纯 TS 工具：`keyboard.ts` 使用 `usePopover.hasDismissLayer()`，`stage.ts` / `timeline.ts` 使用 `dom.commitFocusedDraft()`。
+
+模板 ref：`stageRef / previewVideoRef / templateNameInputRef` 为模块级 ref，组件以字符串 ref 绑定到导入的同名 ref（`<script setup>` 中导入的 ref 可直接作为字符串 ref 目标，开发与生产构建均已验证）；`timelineTrackRef` 由 `TimelineBar` 通过函数 ref 赋值。`templateNameInputRef` 类型为 `{ focus(): void }`，可指向 `UiTextField` 组件实例。
 
 ## 11. 区域 → 组件映射
 

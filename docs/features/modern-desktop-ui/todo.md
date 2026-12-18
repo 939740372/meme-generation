@@ -1,6 +1,6 @@
 # 细化 TODO：现代化桌面客户端 UI 重构 (modern-desktop-ui)
 
-- 状态：implementing
+- 状态：ready-to-merge
 - Feature slug：modern-desktop-ui
 - 分支：feature/modern-desktop-ui
 - 负责人：Claude (AI pair programmer)
@@ -31,23 +31,23 @@
 
 ## 3. 错误和边界
 
-- [ ] 非桌面运行时提示与禁用逻辑保持，完成条件：浏览器打开时显示提示且导入按钮行为与旧版一致
-- [ ] 弹出层靠近窗口边缘自动翻转，完成条件：在检查器底部打开下拉不被裁切
+- [x] 非桌面运行时提示与禁用逻辑保持，完成条件：浏览器打开时显示提示且导入按钮行为与旧版一致（空状态与状态栏提示；两个导入按钮仅忙碌时禁用）
+- [x] 弹出层靠近窗口边缘自动翻转，完成条件：在检查器底部打开下拉不被裁切（UiGallery 中验证下方空间不足时向上翻转；当前检查器内无下拉，逐帧功能新增下拉时复查）
 - [x] `prefers-reduced-motion` 下禁用非必要动画，完成条件：base.css 中有对应规则
-- [ ] 窄窗口 + 素材面板打开时画布保持 ≥ 420px，完成条件：1120×720 截图检查
+- [x] 窄窗口 + 素材面板打开时画布保持 ≥ 420px，完成条件：1120×720 截图检查（窗口 < 1200px 时素材面板 264px，舞台 436px）
 
 ## 4. 测试和验证
 
 - [x] 执行 git diff --check
 - [x] 执行 pnpm build
-- [ ] 执行 Rust check
-- [ ] 完成必要的桌面冒烟和功能验收（Playwright 多尺寸截图 + 交互、行为一致性审查、tauri:dev）
-- [ ] 将真实结果写入 implementation.md
+- [x] 执行 Rust check
+- [x] 完成必要的桌面冒烟和功能验收（Playwright 多尺寸截图 + 交互、行为一致性审查、tauri:dev）
+- [x] 将真实结果写入 implementation.md
 
 ## 5. 合并准备
 
-- [ ] 同步五份 feature 文档状态和内容
-- [ ] 同步根目录 TODO.md
-- [ ] 检查敏感文件、用户媒体和生成物未进入提交
-- [ ] 确认工作区和 diff 范围清晰
+- [x] 同步五份 feature 文档状态和内容
+- [x] 同步根目录 TODO.md（P4 条目保留未勾选，合并到 main 后勾选）
+- [x] 检查敏感文件、用户媒体和生成物未进入提交
+- [x] 确认工作区和 diff 范围清晰
 - [ ] 提交；推送与 PR 合并需经用户确认（本仓库通过 PR 合并 main）

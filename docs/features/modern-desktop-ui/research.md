@@ -1,6 +1,6 @@
 # 需求调研：现代化桌面客户端 UI 重构 (modern-desktop-ui)
 
-- 状态：implementing
+- 状态：ready-to-merge
 - Feature slug：modern-desktop-ui
 - 分支：feature/modern-desktop-ui
 - 负责人：Claude (AI pair programmer)
