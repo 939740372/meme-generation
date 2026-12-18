@@ -10,7 +10,7 @@ use std::{
     process::{Child, ChildStderr, Command, ExitStatus, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, OnceLock, PoisonError,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -314,11 +314,18 @@ fn app_render_emitter(app: AppHandle) -> RenderEmitter {
 struct ManagedProcess {
     child: Arc<Mutex<Child>>,
     cancelled: Arc<AtomicBool>,
+    /// Output file of an export: the exit hook deletes it when it has to kill
+    /// FFmpeg (the supervising thread does not get to run any more).
+    output: Option<PathBuf>,
 }
 
 #[derive(Clone, Default)]
 struct RenderState {
     processes: Arc<Mutex<HashMap<String, ManagedProcess>>>,
+    /// Frame extractions that reserved their task id, and early cancels.
+    frame_tasks: Arc<Mutex<frames::FrameTasks>>,
+    /// Set by the exit hook: no FFmpeg process may be registered any more.
+    closing: Arc<AtomicBool>,
 }
 
 fn resolve_binary(name: &str) -> PathBuf {
@@ -1986,12 +1993,12 @@ fn emit_progress(emit: &RenderEmitter, task_id: &str, stage: &str, progress: f32
     }));
 }
 
-fn emit_failed(emit: &RenderEmitter, task_id: String, code: &str, message: String) {
-    emit(RenderEvent::Failed(RenderFailed {
-        task_id,
+fn failed_event(task_id: &str, code: &str, message: String) -> RenderEvent {
+    RenderEvent::Failed(RenderFailed {
+        task_id: task_id.to_string(),
         code: code.to_string(),
         message,
-    }));
+    })
 }
 
 fn progress_seconds(line: &str) -> Option<f64> {
@@ -2139,12 +2146,16 @@ fn kill_and_reap(process: &ManagedProcess) {
 }
 
 /// Makes a running process reachable by `cancel_render` and the exit hook.
+/// After the exit hook ran, registration fails (the caller kills the process).
 fn register_process(state: &RenderState, task_id: &str, process: &ManagedProcess) -> CommandResult<()> {
-    state
+    let mut processes = state
         .processes
         .lock()
-        .map_err(|_| app_error("TASK_STATE_UNAVAILABLE", "渲染任务状态暂时不可用。"))?
-        .insert(task_id.to_string(), process.clone());
+        .map_err(|_| app_error("TASK_STATE_UNAVAILABLE", "渲染任务状态暂时不可用。"))?;
+    if state.closing.load(Ordering::SeqCst) {
+        return Err(app_error("CANCELLED", "应用正在退出，任务已取消。"));
+    }
+    processes.insert(task_id.to_string(), process.clone());
     Ok(())
 }
 
@@ -2154,15 +2165,25 @@ fn unregister_process(state: &RenderState, task_id: &str) {
     }
 }
 
-/// Exit hook: marks every running FFmpeg process as cancelled, kills and reaps it.
+/// Exit hook: stops new FFmpeg processes and pending frame extractions, then
+/// marks every running process as cancelled, kills and reaps it, and deletes
+/// the output of every export still registered (`run_render` reports an
+/// export only after unregistering it, so none of them was reported as
+/// completed). The app exits right after the hook: nothing may be left to the
+/// supervising threads.
 fn shutdown_processes(state: &RenderState) {
-    let processes: Vec<ManagedProcess> = match state.processes.lock() {
-        Ok(processes) => processes.values().cloned().collect(),
-        Err(poisoned) => poisoned.into_inner().values().cloned().collect(),
+    let processes: Vec<ManagedProcess> = {
+        let processes = state.processes.lock().unwrap_or_else(PoisonError::into_inner);
+        state.closing.store(true, Ordering::SeqCst);
+        frames::cancel_all_frame_tasks(state);
+        processes.values().cloned().collect()
     };
     for process in processes {
         process.cancelled.store(true, Ordering::SeqCst);
         kill_and_reap(&process);
+        if let Some(output) = &process.output {
+            let _ = fs::remove_file(output);
+        }
     }
 }
 
@@ -2217,56 +2238,67 @@ fn run_render(
         let _ = progress_task.join();
     }
     let error_message = join_last_line(error_task);
+    // The outcome is settled, and a failed output deleted, while the task is
+    // still registered: until it is unregistered the exit hook deletes the
+    // output itself, so an exit at any point leaves no partial file behind.
+    let mut event = settle_render(&process, &task_id, status, &output_path, error_message);
     unregister_process(&state, &task_id);
+    if process.cancelled.load(Ordering::SeqCst) && matches!(event, RenderEvent::Completed(_)) {
+        // cancel_render reached the task while its output was being checked.
+        let _ = fs::remove_file(&output_path);
+        event = cancelled_event(task_id.clone());
+    }
+    if matches!(event, RenderEvent::Completed(_)) {
+        emit_progress(&emit, &task_id, "finalizing", 100.0, "GIF 导出完成。");
+    }
+    emit(event);
+}
 
+fn cancelled_event(task_id: String) -> RenderEvent {
+    RenderEvent::Cancelled(RenderCancelled {
+        task_id,
+        message: "任务已取消，未保留不完整的输出文件。".to_string(),
+    })
+}
+
+/// Outcome of an export whose FFmpeg exited (`status`, `None` when it cannot
+/// be observed): the output is checked, and deleted unless it is complete.
+fn settle_render(
+    process: &ManagedProcess,
+    task_id: &str,
+    status: Option<std::process::ExitStatus>,
+    output_path: &Path,
+    error_message: String,
+) -> RenderEvent {
+    let failed = |code: &str, message: String| {
+        let _ = fs::remove_file(output_path);
+        failed_event(task_id, code, message)
+    };
     if process.cancelled.load(Ordering::SeqCst) {
-        emit(RenderEvent::Cancelled(RenderCancelled {
-            task_id,
-            message: "任务已取消，未保留不完整的输出文件。".to_string(),
-        }));
         let _ = fs::remove_file(output_path);
-        return;
+        return cancelled_event(task_id.to_string());
     }
-
     let Some(status) = status else {
-        emit_failed(&emit, task_id, "PROCESS_STATUS_UNKNOWN", "无法读取 FFmpeg 进程状态。".to_string());
-        return;
+        // The process state is unknown: the output is left alone.
+        return failed_event(task_id, "PROCESS_STATUS_UNKNOWN", "无法读取 FFmpeg 进程状态。".to_string());
     };
-
     if !status.success() {
-        emit_failed(&emit, task_id, "FFMPEG_FAILED", trim_error(error_message));
-        let _ = fs::remove_file(output_path);
-        return;
+        return failed("FFMPEG_FAILED", trim_error(error_message));
     }
-
-    let output_bytes = match fs::metadata(&output_path) {
+    let output_bytes = match fs::metadata(output_path) {
         Ok(metadata) if metadata.len() > 0 => metadata.len(),
-        _ => {
-            emit_failed(
-                &emit,
-                task_id,
-                "OUTPUT_INVALID",
-                "FFmpeg 完成了，但没有生成可用的 GIF 文件。".to_string(),
-            );
-            let _ = fs::remove_file(output_path);
-            return;
-        }
+        _ => return failed("OUTPUT_INVALID", "FFmpeg 完成了，但没有生成可用的 GIF 文件。".to_string()),
     };
-
     // The output must be readable with a video stream; its duration is not
     // required (animated WebP declares none).
-    if let Err(error) = probe_video(&output_path) {
-        emit_failed(&emit, task_id, "OUTPUT_NOT_READABLE", error.message);
-        let _ = fs::remove_file(output_path);
-        return;
+    if let Err(error) = probe_video(output_path) {
+        return failed("OUTPUT_NOT_READABLE", error.message);
     }
-
-    emit_progress(&emit, &task_id, "finalizing", 100.0, "GIF 导出完成。");
-    emit(RenderEvent::Completed(RenderCompleted {
-        task_id,
+    RenderEvent::Completed(RenderCompleted {
+        task_id: task_id.to_string(),
         output_path: output_path.to_string_lossy().to_string(),
         output_bytes,
-    }));
+    })
 }
 
 /// Body of `render_gif`: validates the plan, starts FFmpeg and hands it to a
@@ -2310,11 +2342,12 @@ fn start_render(
     let mut child = spawn_ffmpeg(&args)?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
+    let output_path = PathBuf::from(&plan.output_path);
     let process = ManagedProcess {
         child: Arc::new(Mutex::new(child)),
         cancelled: Arc::new(AtomicBool::new(false)),
+        output: Some(output_path.clone()),
     };
-    let output_path = PathBuf::from(&plan.output_path);
     let progress_basis = render_progress_basis(&plan);
     if let Err(error) = register_process(state, &task_id, &process) {
         // Never leave an FFmpeg process running that nothing can cancel.
@@ -2367,8 +2400,9 @@ fn cancel_task(state: &RenderState, task_id: &str) -> CommandResult<()> {
             .map_err(|_| app_error("TASK_STATE_UNAVAILABLE", "渲染任务状态暂时不可用。"))?;
         match processes.get(task_id) {
             Some(process) => process.clone(),
-            // A frame extraction that has not started FFmpeg yet stops on its own.
-            None if frames::cancel_pending_frame_task(task_id) => return Ok(()),
+            // A frame extraction that has not started FFmpeg yet stops on its own;
+            // one that has not even reserved its id yet finds the cancel waiting.
+            None if frames::cancel_frame_task(state, task_id) => return Ok(()),
             None => return Err(app_error("TASK_NOT_FOUND", "渲染任务不存在或已经结束。")),
         }
     };

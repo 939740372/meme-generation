@@ -441,57 +441,130 @@ pub(crate) fn use_graph_file_if_needed(
     }
 }
 
-/// Extraction tasks in progress (id and cancel flag), so two extractions can never
-/// share a directory and a cancel that arrives before FFmpeg starts is not lost.
-/// Lock order everywhere: `RenderState::processes`, then this list.
-static ACTIVE_FRAME_TASKS: Mutex<Vec<(String, Arc<AtomicBool>)>> = Mutex::new(Vec::new());
+/// Early cancels are kept this long for an extraction that has not reserved its id yet.
+const EARLY_CANCEL_TTL: Duration = Duration::from_secs(10);
+/// At most this many early cancels are remembered.
+const MAX_EARLY_CANCELS: usize = 64;
 
-fn active_frame_tasks() -> MutexGuard<'static, Vec<(String, Arc<AtomicBool>)>> {
-    ACTIVE_FRAME_TASKS.lock().unwrap_or_else(PoisonError::into_inner)
+/// Frame extractions of one `RenderState`: reserved task ids with their cancel
+/// flag (so two extractions never share an id and a cancel that arrives before
+/// FFmpeg starts is not lost), and cancels that arrived before their
+/// extraction reserved the id (`cancel_render` right after `extract_frames`:
+/// the async command body may start after the cancel). Lock order everywhere:
+/// `RenderState::processes`, then this.
+#[derive(Debug, Default)]
+pub(crate) struct FrameTasks {
+    active: Vec<(String, Arc<AtomicBool>)>,
+    early_cancels: Vec<(String, Instant)>,
+}
+
+fn lock_tasks(tasks: &Mutex<FrameTasks>) -> MutexGuard<'_, FrameTasks> {
+    tasks.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 struct TaskReservation {
-    task_id: String,
-    /// Shared with the task's `ManagedProcess` once FFmpeg runs.
+    tasks: Arc<Mutex<FrameTasks>>,
+    /// Shared with the task's `ManagedProcess` once FFmpeg runs; also identifies
+    /// the reservation in `FrameTasks::active`.
     cancelled: Arc<AtomicBool>,
 }
 
 impl TaskReservation {
+    /// Reserves `task_id`. `CANCELLED` when a cancel for it arrived in the last
+    /// `EARLY_CANCEL_TTL` or the app is exiting.
     fn acquire(state: &RenderState, task_id: &str) -> CommandResult<Self> {
         let processes = state
             .processes
             .lock()
             .map_err(|_| app_error("TASK_STATE_UNAVAILABLE", "渲染任务状态暂时不可用。"))?;
-        let mut active = active_frame_tasks();
-        if processes.contains_key(task_id) || active.iter().any(|(id, _)| id == task_id) {
+        let mut tasks = lock_tasks(&state.frame_tasks);
+        if state.closing.load(Ordering::SeqCst) {
+            return Err(cancelled_error());
+        }
+        if processes.contains_key(task_id) || tasks.active.iter().any(|(id, _)| id == task_id) {
             return Err(app_error("INVALID_TASK_ID", "该任务 ID 正在使用中。"));
         }
+        let now = Instant::now();
+        tasks.early_cancels.retain(|(_, at)| now.duration_since(*at) < EARLY_CANCEL_TTL);
+        if let Some(index) = tasks.early_cancels.iter().position(|(id, _)| id == task_id) {
+            tasks.early_cancels.remove(index);
+            return Err(cancelled_error());
+        }
         let cancelled = Arc::new(AtomicBool::new(false));
-        active.push((task_id.to_string(), cancelled.clone()));
+        tasks.active.push((task_id.to_string(), cancelled.clone()));
         Ok(Self {
-            task_id: task_id.to_string(),
+            tasks: state.frame_tasks.clone(),
             cancelled,
         })
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Creates the task's directory unless the task was cancelled. The exit hook
+    /// flags every reservation under the same lock before the temp root is
+    /// deleted, so no directory appears after that.
+    fn create_dir(&self, dir: &Path) -> CommandResult<TempDirGuard> {
+        let _tasks = lock_tasks(&self.tasks);
+        if self.is_cancelled() {
+            return Err(cancelled_error());
+        }
+        if let Some(parent) = dir.parent() {
+            fs::create_dir_all(parent).map_err(temp_error)?;
+        }
+        create_private_dir(dir).map_err(temp_error)?;
+        Ok(TempDirGuard::new(dir.to_path_buf()))
+    }
+
+    /// Ends the task: `CANCELLED` when a cancel reached it first; later
+    /// cancels find no task (it is over).
+    fn finish(self) -> CommandResult<()> {
+        let mut tasks = lock_tasks(&self.tasks);
+        tasks.active.retain(|(_, flag)| !Arc::ptr_eq(flag, &self.cancelled));
+        if self.is_cancelled() {
+            Err(cancelled_error())
+        } else {
+            Ok(())
+        }
     }
 }
 
 impl Drop for TaskReservation {
     fn drop(&mut self) {
-        active_frame_tasks().retain(|(id, _)| id != &self.task_id);
+        lock_tasks(&self.tasks)
+            .active
+            .retain(|(_, flag)| !Arc::ptr_eq(flag, &self.cancelled));
     }
 }
 
-/// `cancel_render` for an extraction whose FFmpeg process is not registered
-/// yet (still probing the input): flags it so it stops before or right after
-/// spawning. Call with `RenderState::processes` locked. Returns whether the id
-/// belongs to such a task.
-pub(crate) fn cancel_pending_frame_task(task_id: &str) -> bool {
-    match active_frame_tasks().iter().find(|(id, _)| id == task_id) {
-        Some((_, cancelled)) => {
-            cancelled.store(true, Ordering::SeqCst);
-            true
+/// `cancel_render` for an id without a registered process: flags the
+/// extraction that reserved it (it stops before or right after spawning
+/// FFmpeg) and returns true; otherwise remembers the cancel for an extraction
+/// that is about to reserve it and returns false. Call with
+/// `RenderState::processes` locked.
+pub(crate) fn cancel_frame_task(state: &RenderState, task_id: &str) -> bool {
+    let mut tasks = lock_tasks(&state.frame_tasks);
+    if let Some((_, cancelled)) = tasks.active.iter().find(|(id, _)| id == task_id) {
+        cancelled.store(true, Ordering::SeqCst);
+        return true;
+    }
+    if validate_task_id(task_id).is_ok() {
+        let now = Instant::now();
+        tasks.early_cancels.retain(|(_, at)| now.duration_since(*at) < EARLY_CANCEL_TTL);
+        if tasks.early_cancels.len() >= MAX_EARLY_CANCELS {
+            tasks.early_cancels.remove(0);
         }
-        None => false,
+        tasks.early_cancels.push((task_id.to_string(), now));
+    }
+    false
+}
+
+/// Exit hook: flags every reserved extraction. Call with
+/// `RenderState::processes` locked after setting `RenderState::closing`.
+pub(crate) fn cancel_all_frame_tasks(state: &RenderState) {
+    for (_, cancelled) in &lock_tasks(&state.frame_tasks).active {
+        cancelled.store(true, Ordering::SeqCst);
     }
 }
 
@@ -669,12 +742,11 @@ pub(crate) fn run_extract_frames(
     let dir = root.join(FRAMES_DIR).join(task_id);
     // Frames of an earlier extraction with the same id must not be counted.
     remove_path(&dir);
-    fs::create_dir_all(&dir).map_err(temp_error)?;
-    let guard = TempDirGuard::new(dir.clone());
+    let guard = reservation.create_dir(&dir)?;
     let pattern = path_to_string(&guard.path().join("frame_%05d.jpg"))?;
     let args = extract_args(&plan, cached_hardware_info(), pattern);
 
-    if reservation.cancelled.load(Ordering::SeqCst) {
+    if reservation.is_cancelled() {
         return Err(cancelled_error());
     }
     let mut child = spawn_ffmpeg(&args)?;
@@ -683,6 +755,7 @@ pub(crate) fn run_extract_frames(
     let process = ManagedProcess {
         child: Arc::new(Mutex::new(child)),
         cancelled: reservation.cancelled.clone(),
+        output: None,
     };
     if let Err(error) = register_process(state, task_id, &process) {
         kill_and_reap(&process);
@@ -739,6 +812,9 @@ pub(crate) fn run_extract_frames(
             })
         })
         .collect::<CommandResult<Vec<_>>>()?;
+    // A cancel that arrived after FFmpeg exited still wins (the guard then
+    // deletes the frames); once finished, the result belongs to the caller.
+    reservation.finish()?;
     let dir = path_to_string(&guard.keep())?;
     report(100.0, "抽帧完成。");
     Ok(FrameSetResult {
@@ -757,7 +833,11 @@ pub(crate) fn run_extract_frames(
 
 /// Extracts the frames of the plan's clip as JPEGs (one per base-chain frame,
 /// file index = frame n) and emits `frames_progress`. Cancel with
-/// `cancel_render(taskId)`; the frames stay until `release_frames(dir)` or exit.
+/// `cancel_render(taskId)`, also right after invoking (the cancel is kept for
+/// a few seconds; `cancel_render` then still answers `TASK_NOT_FOUND`): the
+/// command then fails with `CANCELLED`, unless it had already finished, in
+/// which case its result must be released too. The frames stay until
+/// `release_frames(dir)` or exit.
 #[tauri::command]
 pub(crate) async fn extract_frames(
     app: AppHandle,
@@ -930,6 +1010,7 @@ pub(crate) fn run_frame_preview(
     let process = ManagedProcess {
         child: Arc::new(Mutex::new(child)),
         cancelled: Arc::new(AtomicBool::new(false)),
+        output: None,
     };
     // Registered so the exit hook can kill it; the id is never shown to the frontend.
     if let Err(error) = register_process(state, &preview_id, &process) {
@@ -1014,13 +1095,97 @@ mod tests {
             "INVALID_TASK_ID"
         );
         // A cancel before FFmpeg is registered reaches the reservation.
-        assert!(!first.cancelled.load(Ordering::SeqCst));
-        assert!(cancel_pending_frame_task("frames-dup"));
-        assert!(first.cancelled.load(Ordering::SeqCst));
-        assert!(!cancel_pending_frame_task("frames-other"));
+        assert!(!first.is_cancelled());
+        assert!(cancel_frame_task(&state, "frames-dup"));
+        assert!(first.is_cancelled());
+        // Reservations belong to their RenderState.
+        assert!(TaskReservation::acquire(&RenderState::default(), "frames-dup").is_ok());
         drop(first);
-        assert!(!cancel_pending_frame_task("frames-dup"));
         assert!(TaskReservation::acquire(&state, "frames-dup").is_ok());
+    }
+
+    #[test]
+    fn cancels_before_the_reservation_are_kept_briefly() {
+        let state = RenderState::default();
+        // cancel_render right after extract_frames, before the command reserved the id.
+        assert!(!cancel_frame_task(&state, "early"));
+        assert_eq!(TaskReservation::acquire(&state, "early").err().unwrap().code, "CANCELLED");
+        // The cancel is consumed: a new extraction with that id runs.
+        assert!(TaskReservation::acquire(&state, "early").is_ok());
+        // Invalid ids are never remembered; old cancels expire.
+        assert!(!cancel_frame_task(&state, "../x"));
+        assert!(lock_tasks(&state.frame_tasks).early_cancels.is_empty());
+        assert!(!cancel_frame_task(&state, "late"));
+        lock_tasks(&state.frame_tasks).early_cancels[0].1 -= EARLY_CANCEL_TTL;
+        assert!(TaskReservation::acquire(&state, "late").is_ok());
+        for index in 0..MAX_EARLY_CANCELS + 5 {
+            cancel_frame_task(&state, &format!("finished-{index}"));
+        }
+        assert_eq!(lock_tasks(&state.frame_tasks).early_cancels.len(), MAX_EARLY_CANCELS);
+
+        // A cancel while the task runs wins over its result; after finish it does not.
+        let running = TaskReservation::acquire(&state, "running").unwrap();
+        assert!(cancel_frame_task(&state, "running"));
+        assert_eq!(running.finish().err().unwrap().code, "CANCELLED");
+        let done = TaskReservation::acquire(&state, "done").unwrap();
+        assert!(done.finish().is_ok());
+        assert!(!cancel_frame_task(&state, "done"), "a finished task is not found");
+
+        // The exit hook flags reservations; afterwards nothing can be reserved.
+        let pending = TaskReservation::acquire(&state, "pending").unwrap();
+        state.closing.store(true, Ordering::SeqCst);
+        cancel_all_frame_tasks(&state);
+        assert!(pending.is_cancelled());
+        let dir = scratch("closing");
+        assert_eq!(pending.create_dir(&dir.path().join("frames").join("pending-1")).err().unwrap().code, "CANCELLED");
+        assert!(!dir.path().join("frames").exists());
+        assert_eq!(TaskReservation::acquire(&state, "fresh").err().unwrap().code, "CANCELLED");
+    }
+
+    /// `sleep 30` registered like an FFmpeg process of `RenderState`.
+    #[cfg(unix)]
+    fn sleeper(state: &RenderState, task_id: &str, output: Option<PathBuf>) -> CommandResult<ManagedProcess> {
+        let child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let process = ManagedProcess {
+            child: Arc::new(Mutex::new(child)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            output,
+        };
+        match register_process(state, task_id, &process) {
+            Ok(()) => Ok(process),
+            Err(error) => {
+                kill_and_reap(&process);
+                Err(error)
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_hook_stops_everything_and_deletes_unreported_exports() {
+        let scratch = scratch("exit-hook");
+        let state = RenderState::default();
+        let partial = scratch.path().join("partial.mp4");
+        fs::write(&partial, b"truncated").unwrap();
+        let export = sleeper(&state, "render-1", Some(partial.clone())).unwrap();
+        let preview = sleeper(&state, "preview-1", None).unwrap();
+        let unrelated = scratch.path().join("keep.mp4");
+        fs::write(&unrelated, b"x").unwrap();
+        // An extraction that reserved its id but has not started FFmpeg yet.
+        let pending = TaskReservation::acquire(&state, "frames-1").unwrap();
+
+        crate::shutdown_processes(&state);
+        for process in [&export, &preview] {
+            assert!(process.cancelled.load(Ordering::SeqCst));
+            assert!(process.child.lock().unwrap().try_wait().unwrap().is_some(), "killed and reaped");
+        }
+        assert!(!partial.exists(), "the export's output is deleted by the hook itself");
+        assert!(unrelated.exists());
+        assert!(pending.is_cancelled());
+        assert_eq!(pending.finish().err().unwrap().code, "CANCELLED");
+        // Nothing new can start.
+        assert_eq!(sleeper(&state, "render-2", None).err().unwrap().code, "CANCELLED");
+        assert_eq!(TaskReservation::acquire(&state, "frames-2").err().unwrap().code, "CANCELLED");
     }
 
     #[cfg(unix)]

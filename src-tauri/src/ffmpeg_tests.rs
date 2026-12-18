@@ -1048,6 +1048,49 @@ fn cancelled_export_leaves_no_output_or_graph_file() {
     assert_eq!(cancel_task(&clip.state, "render-0").unwrap_err().code, "TASK_NOT_FOUND");
 }
 
+#[test]
+#[ignore = "runs the FFmpeg sidecar"]
+fn exit_hook_stops_exports_and_deletes_their_output() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let clip = Clip::new("exit");
+    let plan = clip.plan("mp4", None);
+    let output = PathBuf::from(&plan.output_path);
+    // The exit hook runs while FFmpeg writes the output; the app exits right
+    // after it, so the output must be gone when it returns.
+    let checked = Arc::new(Mutex::new(None));
+    let record = checked.clone();
+    let state = clip.state.clone();
+    let watched = output.clone();
+    let events = run_export(&clip, plan.clone(), move |event| {
+        if let RenderEvent::Progress(progress) = event {
+            if progress.stage == "starting" {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !watched.exists() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                let existed = watched.exists();
+                crate::shutdown_processes(&state);
+                *record.lock().unwrap() = Some((existed, watched.exists()));
+            }
+        }
+    });
+    assert_eq!(*checked.lock().unwrap(), Some((true, false)), "output existed, then the hook deleted it");
+    assert!(matches!(events.last(), Some(RenderEvent::Cancelled(_))), "{events:?}");
+    assert!(!output.exists());
+    assert_eq!(clip.graph_files(), 0);
+
+    // After the hook nothing starts any more.
+    let ignore: RenderEmitter = Arc::new(|_| {});
+    let late = start_render(ignore, &clip.state, plan.clone(), Some(&clip.root()));
+    assert_eq!(late.err().map(|error| error.code).as_deref(), Some("CANCELLED"));
+    assert!(clip.state.processes.lock().unwrap().is_empty());
+    assert!(!output.exists(), "no output of the refused export");
+    let extraction = frames::run_extract_frames(&clip.state, plan, "after-exit", &clip.root(), &|_, _| {});
+    assert_eq!(extraction.err().map(|error| error.code).as_deref(), Some("CANCELLED"));
+}
+
 // ---------------------------------------------------------------------------
 // Single-frame preview
 
