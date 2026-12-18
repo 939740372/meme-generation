@@ -227,6 +227,40 @@
 - 功能验收：（待填写）
 - 未覆盖平台：（待填写）
 
+### Rust 自测（后端阶段）
+
+- 日期：2026-12-18
+- 范围：后端阶段（`src-tauri/`），代码至提交 `8e780f9`；前端、`pnpm build` 与 `pnpm tauri:dev` 冒烟属于前端阶段，未在此记录。
+- 平台：macOS 27.3，arm64（Apple Silicon）；rustc / cargo 1.100.0；sidecar FFmpeg 9.0.2（`src-tauri/binaries/ffmpeg-aarch64-apple-darwin` 与 `ffprobe-aarch64-apple-darwin`，未提交）。
+- 命令（在仓库根目录执行；`CARGO_TARGET_DIR` 指向共享的 target 目录，只影响编译缓存位置）：
+
+  ~~~bash
+  PATH=/Users/ryantorres/.cargo/bin:$PATH CARGO_TARGET_DIR=/Volumes/M2SSD/GitHub/meme-generation/src-tauri/target cargo check --manifest-path src-tauri/Cargo.toml --locked
+  PATH=/Users/ryantorres/.cargo/bin:$PATH CARGO_TARGET_DIR=/Volumes/M2SSD/GitHub/meme-generation/src-tauri/target cargo test --manifest-path src-tauri/Cargo.toml
+  PATH=/Users/ryantorres/.cargo/bin:$PATH CARGO_TARGET_DIR=/Volumes/M2SSD/GitHub/meme-generation/src-tauri/target cargo test --manifest-path src-tauri/Cargo.toml -- --ignored --test-threads=2
+  git diff --check
+  ~~~
+
+| 命令 | 预期 | 实际 |
+| --- | --- | --- |
+| `cargo check --locked` | 通过，无警告 | 通过，无警告 |
+| `cargo test` | 单元测试全部通过 | lib：92 passed，0 failed，18 ignored（sidecar 测试）；main 与 doc-tests 各 0 个 |
+| `cargo test -- --ignored --test-threads=2` | 18 个 sidecar 集成测试全部通过 | 18 passed，0 failed，约 13 s |
+| `git diff --check` | 无输出 | 无输出 |
+
+- 缺少 FFmpeg 时：sidecar 测试失败并提示设置 `MEME_SKIP_FFMPEG_TESTS=1`；设置后打印 “skipped: …” 并通过（已用不存在的 `FFMPEG_BINARY` 验证两种情况）。
+- 修复前对照：把新的 sidecar 测试放到修复前的提交 `802923f` 上运行（临时 worktree，已删除），全部按原缺陷失败：
+  - 长编辑列表：FFmpeg 报错，导出失败；
+  - 彩色矩阵：GIF 无预设时 20 帧全部变化；逐帧覆盖 + 全局暗角：第 10–19 帧变化；
+  - 末帧文字：第 16 帧没有文字；
+  - 无帧集预览第 10 帧：`FRAME_OUT_OF_RANGE`；帧数 10 配 11 帧的签名：校验通过；
+  - `%` 路径：`FFMPEG_FAILED`；`clip`/`CLIP`/再次 `clip` 共用 `frames/clip`；提前取消：抽帧照常完成；
+  - 退出钩子返回时导出输出仍在。
+- 0–60.04 s @ 10fps（预计 600、实际 601）在修复前后都是解码后才返回 `TOO_MANY_FRAMES`：该行为未改（§6、§8）。
+- 未覆盖：
+  - Windows、Linux 未运行；Windows 专用代码（`cfg(not(unix))` 的临时基目录）在 macOS 上既不编译也不运行；
+  - GPU 硬件加速路径（测试固定 `hwAccel: disabled`）。
+
 ## 6. 已知限制
 
 - 逐帧贴纸、画笔、关键帧动画、撤销/重做不在本次范围。
@@ -254,4 +288,29 @@
 
 ## 8. 与设计的差异
 
-无（实现过程中如有差异在此记录）。
+以下差异均已同步到 design.md（§4.1、§4.2、§4.4、§4.5、§5、§6）。
+
+后端实现阶段：
+- 文字图层上限：Rust 原上限为 6（不是 4），改为 16；前端常量在前端阶段同步为 16。
+- 带 `frameRange` 的文字需要帧集：计划没有 `frameEdits` 时返回 `INVALID_FRAME_EDITS`（`render_gif` 与 `render_frame_preview` 共用校验）。
+- 错误码补充：
+  - `extract_frames` 还会返回 `INVALID_TIME_RANGE`、`TEMP_DIR_UNAVAILABLE`；`INVALID_TASK_ID` 也表示 taskId 正在使用；
+  - `render_frame_preview` 还会返回与 `render_gif` 相同的计划校验错误；
+  - 应用退出过程中启动的任务返回 `CANCELLED`。
+- `render_gif` / `cancel_render` 改为 `start_render` / `cancel_task` 的薄封装，事件经 `RenderEmitter` 发出，事件名与载荷不变（便于用真实 FFmpeg 测试导出路径）。
+- 超出设计的全局修复（§3.3）：WebP 输出校验改用 `probe_video`（原先所有 WebP 导出都失败）；slow05x 无时序链时在叠加之后追加 `fps=F/2`。
+
+审查修复阶段：
+- 求和表达式每 32 项分组，同倍数且连续的定格合并为 `clip(N-a,0,b-a+1)*(R-1)`：设计中的平铺 `+` 链在约 100 项时被 FFmpeg 9.0.2 拒绝。
+- 逐帧画质/特效改走旁路分支（`split` / `interleave` / `select`），不再在主链上内联 `enable`：内联会改变所有帧的像素格式转换（逐帧复古使整段 MP4 改变），并使全局暗角的抖动噪声在被覆盖帧之后错位。
+- 高级文字 pad 时长改为片段时长 + 60 s：设计沿用的“片段时长（两位小数）”会让末帧丢失文字（既有缺陷）。
+- 帧集签名改为 `v2`，加入帧数：设计要求导出携带与帧集一致的签名和帧数，但原实现从未检查 `frameCount`。
+- 无帧集时单帧渲染的帧号上限改为 `⌈(时长 + 1/源帧率) × sampleFps⌉ + 1`，不再用预计帧数（常少 1 帧，末帧无法预览）。
+- 抽帧前的 600 帧判断仍用预计帧数，未改为上界：不知道源帧位置的上界会误拒恰好 600 帧的片段（20 s @ 30fps、30fps 源，FFmpeg 实测 600 帧，上界为 601）。预计 600、实际 601 的片段仍在抽帧后被拒绝；精确的前置判断需要用 ffprobe 读取源帧时间戳并模拟 trim/fps 的取整，留待后续。
+- 抽帧目录改为 `frames/{taskId}-{seq}/`，不再删除同名目录；路径中的 `%` 写作 `%%`。
+- 临时基目录改为按用户私有：Unix `meme-studio-{uid}`（0700，不可信时改用新目录），Windows 仍为 `%TEMP%\meme-studio`。
+- 取消与退出：
+  - 抽帧登记前到达的取消保留 10 秒（最多 64 个）；抽帧在返回结果前都可被取消；
+  - 退出钩子禁止新任务、标记待启动的抽帧、删除仍在登记中的导出的输出；
+  - 导出先确定结果（失败时删除输出）再注销任务，注销后才报告完成；输出校验期间到达的取消也会生效（`render_cancelled`，删除输出）。
+- sidecar 集成测试在找不到 FFmpeg 或字体时失败，除非设置 `MEME_SKIP_FFMPEG_TESTS=1`。
