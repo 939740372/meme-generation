@@ -1185,4 +1185,156 @@ mod tests {
         let disabled = RenderPlan { hw_accel: Some("disabled".to_string()), ..plan };
         assert_eq!(input_args(&disabled, &hw)[0], "-ss");
     }
+
+    // -----------------------------------------------------------------------
+    // Integration tests with the real FFmpeg: `cargo test -- --ignored`.
+
+    fn run_ffmpeg(args: &[&str]) -> Vec<u8> {
+        let output = crate::new_hidden_command(crate::resolve_binary("ffmpeg"))
+            .args(args)
+            .output()
+            .expect("ffmpeg (set FFMPEG_BINARY or add the sidecar to src-tauri/binaries)");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        output.stdout
+    }
+
+    /// One luma byte per frame, read at pixel (32, 18).
+    fn lumas(path: &Path) -> Vec<u8> {
+        run_ffmpeg(&[
+            "-hide_banner", "-loglevel", "error", "-i", path.to_str().unwrap(), "-fps_mode", "passthrough",
+            "-vf", "format=gray,crop=1:1:32:18", "-f", "rawvideo", "-pix_fmt", "gray", "-",
+        ])
+    }
+
+    fn assert_close(actual: &[u8], expected: &[u8], tolerance: u8) {
+        assert_eq!(actual.len(), expected.len(), "{actual:?} vs {expected:?}");
+        for (a, e) in actual.iter().zip(expected) {
+            assert!(a.abs_diff(*e) <= tolerance, "{actual:?} vs {expected:?}");
+        }
+    }
+
+    fn png_lumas(data_url: &str, path: &Path) -> Vec<u8> {
+        let png = BASE64
+            .decode(data_url.strip_prefix("data:image/png;base64,").expect("png data url"))
+            .unwrap();
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        fs::write(path, png).unwrap();
+        lumas(path)
+    }
+
+    #[test]
+    #[ignore = "runs the FFmpeg sidecar"]
+    fn extracts_previews_and_exports_with_ffmpeg() {
+        use crate::frame_edits::{FrameEdits, FrameHold, FrameOverride};
+
+        let scratch = scratch("it");
+        let dir = scratch.path();
+        // 20 frames at 10 fps; frame k has luma 10k + 20 (read back as `source[k]`).
+        let input = dir.join("luma.mkv");
+        run_ffmpeg(&[
+            "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+            "color=c=black:s=64x36:r=10:d=2,format=yuv420p,geq=lum='10*N+20':cb=128:cr=128",
+            "-c:v", "ffv1", input.to_str().unwrap(),
+        ]);
+        let source = lumas(&input);
+        assert_eq!(source.len(), 20);
+        let root = dir.join("1-1");
+        let state = RenderState::default();
+        let plan = RenderPlan {
+            input_path: path_to_string(&input).unwrap(),
+            output_path: path_to_string(&dir.join("out.gif")).unwrap(),
+            start_secs: 0.0,
+            end_secs: 2.0,
+            output_width: 64,
+            fps: 10,
+            format: Some("gif".to_string()),
+            hw_accel: Some("disabled".to_string()),
+            ..Default::default()
+        };
+
+        // Extraction: file index = frame n, one frame per base-chain output frame.
+        let reports = Mutex::new(Vec::new());
+        let report = |progress: f32, _: &str| reports.lock().unwrap().push(progress);
+        let set = run_extract_frames(&state, plan.clone(), "frames-it", &root, &report).unwrap();
+        assert_eq!((set.frame_count, set.width, set.height), (20, 64, 36));
+        assert_eq!(set.signature, frame_edits::plan_frame_signature(&plan).unwrap());
+        assert_eq!(set.frames[7].source_ms, 700);
+        assert!(set.frames.iter().enumerate().all(|(k, frame)| frame.index as usize == k));
+        assert_eq!(reports.lock().unwrap().last(), Some(&100.0));
+        let extracted: Vec<u8> = set.frames.iter().flat_map(|frame| lumas(Path::new(&frame.path))).collect();
+        assert_close(&extracted, &source, 3);
+        assert!(state.processes.lock().unwrap().is_empty());
+
+        // fast2x samples every other source frame at sampleFps = fps / 2.
+        let fast_plan = RenderPlan { video_filter: Some("fast2x".to_string()), ..plan.clone() };
+        let fast = run_extract_frames(&state, fast_plan, "frames-it-2x", &root, &|_, _| {}).unwrap();
+        assert_eq!((fast.frame_count, fast.sample_fps, fast.frames[3].source_ms), (10, 5.0, 600));
+        let fast_lumas: Vec<u8> = fast.frames.iter().flat_map(|frame| lumas(Path::new(&frame.path))).collect();
+        let every_other: Vec<u8> = source.iter().step_by(2).copied().collect();
+        assert_close(&fast_lumas, &every_other, 3);
+        release_frames_in(&root, &fast.dir).unwrap();
+        assert!(!Path::new(&fast.dir).exists());
+
+        // Preview of frame 7, without and with frame edits (graph file).
+        let png = dir.join("preview.png");
+        let preview = run_frame_preview(&state, plan.clone(), 7, Some(&root)).unwrap();
+        assert_close(&png_lumas(&preview, &png), &source[7..8], 3);
+        let edits = FrameEdits {
+            frame_count: set.frame_count,
+            signature: set.signature.clone(),
+            overrides: vec![FrameOverride {
+                frame: 7,
+                effect: Some("invert".to_string()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let edited = RenderPlan { frame_edits: Some(edits.clone()), ..plan.clone() };
+        let inverted = run_frame_preview(&state, edited.clone(), 7, Some(&root)).unwrap();
+        assert_close(&png_lumas(&inverted, &png), &[255 - source[7]], 3);
+        let untouched = run_frame_preview(&state, edited.clone(), 6, Some(&root)).unwrap();
+        assert_close(&png_lumas(&untouched, &png), &source[6..7], 3);
+        assert_eq!(
+            run_frame_preview(&state, edited.clone(), 20, Some(&root)).err().unwrap().code,
+            "FRAME_OUT_OF_RANGE"
+        );
+        let graphs = root.join(GRAPHS_DIR);
+        assert_eq!(fs::read_dir(&graphs).unwrap().count(), 0, "preview graph files are removed");
+
+        // Export through -/filter_complex: skip frame 3, show frame 5 twice.
+        let export = RenderPlan {
+            frame_edits: Some(FrameEdits {
+                skipped_frames: vec![3],
+                holds: vec![FrameHold { frame: 5, repeat: 2 }],
+                ..edits
+            }),
+            ..plan.clone()
+        };
+        let media = probe_media(&input).unwrap();
+        crate::validate_render_plan(&export, &media).unwrap();
+        let no_hw = HardwareAccelerationInfo {
+            supported: false,
+            engine: "None".to_string(),
+            encoder: "libx264".to_string(),
+            description: String::new(),
+        };
+        let mut args = crate::build_ffmpeg_args_with_hw(&export, &no_hw);
+        let graph_file = use_graph_file_in(&mut args, true, &root, "render-it").unwrap().expect("graph file");
+        let position = args.iter().position(|arg| arg == "-/filter_complex").expect("-/filter_complex");
+        assert_eq!(Path::new(&args[position + 1]), graph_file.path());
+        let output = crate::new_hidden_command(crate::resolve_binary("ffmpeg")).args(&args).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        drop(graph_file);
+        assert_eq!(fs::read_dir(&graphs).unwrap().count(), 0);
+        let mut expected: Vec<u8> = source.clone();
+        expected.remove(3);
+        expected.insert(4, source[5]);
+        // Source frame 7 (output position 7: 0 1 2 4 5 5 6 7 …) is inverted in the export too.
+        expected[7] = 255 - source[7];
+        assert_close(&lumas(Path::new(&export.output_path)), &expected, 4);
+
+        release_frames_in(&root, &set.dir).unwrap();
+        assert!(!Path::new(&set.dir).exists());
+        assert!(state.processes.lock().unwrap().is_empty());
+    }
 }

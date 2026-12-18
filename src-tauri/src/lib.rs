@@ -4370,4 +4370,141 @@ mod tests {
 
         let _ = fs::remove_file(&input);
     }
+
+    #[test]
+    fn parses_progress_lines() {
+        assert_eq!(progress_frames("frame=42"), Some(42));
+        assert_eq!(progress_frames("frame=0"), Some(0));
+        assert_eq!(progress_frames("frame=N/A"), None);
+        assert_eq!(progress_frames("fps=12.5"), None);
+        assert_eq!(progress_seconds("out_time_ms=1500000"), Some(1.5));
+        assert_eq!(progress_seconds("out_time_ms=N/A"), None);
+
+        let frames = ProgressBasis::Frames(20);
+        assert_eq!(progress_fraction("frame=5", frames), Some(0.25));
+        assert_eq!(progress_fraction("frame=40", frames), Some(1.0));
+        assert_eq!(progress_fraction("out_time_ms=1000000", frames), None);
+        let seconds = ProgressBasis::Seconds(2.0);
+        assert_eq!(progress_fraction("out_time_ms=1000000", seconds), Some(0.5));
+        assert_eq!(progress_fraction("out_time_ms=-5000", seconds), Some(0.0));
+        assert_eq!(progress_fraction("frame=5", seconds), None);
+        assert_eq!(progress_fraction("progress=end", seconds), None);
+    }
+
+    #[test]
+    fn progress_basis_follows_frame_edits_and_speed() {
+        let plan = small_plan("output.gif");
+        assert_eq!(render_progress_basis(&plan), ProgressBasis::Seconds(2.0));
+        let fast = RenderPlan {
+            video_filter: Some("fast2x".to_string()),
+            ..plan.clone()
+        };
+        assert_eq!(render_progress_basis(&fast), ProgressBasis::Seconds(1.0));
+        let slow = RenderPlan {
+            video_filter: Some("slow05x".to_string()),
+            ..plan.clone()
+        };
+        assert_eq!(render_progress_basis(&slow), ProgressBasis::Seconds(4.0));
+        // Kept frames plus the extra copies of held frames: 20 − 2 + (3 − 1).
+        let edited = RenderPlan {
+            frame_edits: Some(FrameEdits {
+                skipped_frames: vec![3, 4],
+                holds: vec![FrameHold { frame: 5, repeat: 3 }],
+                ..frame_set(20)
+            }),
+            ..slow
+        };
+        assert_eq!(render_progress_basis(&edited), ProgressBasis::Frames(20));
+    }
+
+    #[test]
+    fn preview_graph_stops_after_the_overlays() {
+        let plan = RenderPlan {
+            video_filter: Some("reverse".to_string()),
+            image_overlay: Some(sticker()),
+            text_layers: Some(vec![ranged(quote_text(), 1, 2)]),
+            frame_edits: Some(FrameEdits {
+                skipped_frames: vec![3],
+                holds: vec![FrameHold { frame: 5, repeat: 2 }],
+                ..frame_set(20)
+            }),
+            ..small_plan("output.gif")
+        };
+        let preview = |plan: &RenderPlan, frame| build_filter_graph_for(plan, Some(TEST_FONT), GraphTarget::Preview(frame));
+        // No timing chain, no reverse and no palette: source-order frame K after every overlay.
+        assert_eq!(
+            preview(&plan, 7),
+            format!(
+                "[0:v]scale=320:-1:flags=lanczos,fps=10,{QUOTE_DRAWTEXT}:enable='between(n,1,2)'[base];\
+                 [1:v]scale=80:-1:flags=lanczos[sticker];[base][sticker]overlay=50:50:eof_action=pass,\
+                 select='eq(n,7)'[vout]"
+            )
+        );
+        // The export graph of the same plan is unchanged by the preview target.
+        assert_eq!(build_filter_graph_for(&plan, Some(TEST_FONT), GraphTarget::Export), graph_with_test_font(&plan));
+
+        let simple = small_plan("output.mp4");
+        assert_eq!(
+            preview(&simple, 0),
+            "[0:v]scale=320:-2:flags=lanczos,fps=10,select='eq(n,0)'[vout]"
+        );
+        // Advanced text (pad overlays) and WebP: the preview tail replaces `null[vout]`.
+        let advanced = RenderPlan {
+            text_layers: Some(vec![rotated_text(), arc_text()]),
+            frame_edits: Some(frame_set(20)),
+            ..small_plan("output.webp")
+        };
+        let graph = preview(&advanced, 19);
+        assert!(graph.ends_with(";[v_2_2]select='eq(n,19)'[vout]"), "{graph}");
+        assert!(!graph.contains("null[vout]") && !graph.contains("reverse"));
+        assert_eq!(graph.matches("[vout]").count(), 1);
+    }
+
+    #[test]
+    fn preview_validation_ignores_the_output_path() {
+        let input = env::temp_dir().join(format!("meme-validate-preview-{}.mp4", std::process::id()));
+        fs::write(&input, b"preview source").expect("write input");
+        let media = MediaInfo {
+            path: input.to_string_lossy().to_string(),
+            file_name: "input.mp4".to_string(),
+            format: "mov,mp4,m4a,3gp,3g2,mj2".to_string(),
+            duration_secs: 5.0,
+            width: 640,
+            height: 360,
+            fps: 30.0,
+            has_audio: false,
+        };
+        let plan = RenderPlan {
+            input_path: input.to_string_lossy().to_string(),
+            output_path: "/no/such/dir/output.gif".to_string(),
+            ..small_plan("output.gif")
+        };
+        assert_eq!(
+            validate_render_plan(&plan, &media).err().map(|error| error.code).as_deref(),
+            Some("OUTPUT_DIRECTORY_INVALID")
+        );
+        assert!(validate_preview_plan(&plan, &media).is_ok());
+        // Content and frame edits are still checked.
+        let stale = RenderPlan {
+            frame_edits: Some(FrameEdits {
+                signature: "v1:stale".to_string(),
+                ..frame_set(20)
+            }),
+            ..plan.clone()
+        };
+        assert_eq!(
+            validate_preview_plan(&stale, &media).err().map(|error| error.code).as_deref(),
+            Some("FRAME_EDITS_STALE")
+        );
+        let wide = RenderPlan {
+            output_width: 4000,
+            ..plan.clone()
+        };
+        assert_eq!(
+            validate_preview_plan(&wide, &media).err().map(|error| error.code).as_deref(),
+            Some("INVALID_OUTPUT_WIDTH")
+        );
+        assert!(validate_frame_source(&wide, &media).is_err());
+        let _ = fs::remove_file(&input);
+    }
 }

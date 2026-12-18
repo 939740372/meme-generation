@@ -876,6 +876,21 @@ mod tests {
     }
 
     #[test]
+    fn estimates_frame_counts_and_source_times() {
+        assert_eq!(estimate_frame_count(0.0, 2.0, 10.0), 20);
+        assert_eq!(estimate_frame_count(1.5, 3.5, 5.0), 10);
+        assert_eq!(estimate_frame_count(0.0, 60.0, 10.0), 600);
+        assert_eq!(estimate_frame_count(0.0, 60.06, 10.0), 601);
+        assert_eq!(estimate_frame_count(0.0, 0.01, 10.0), 1);
+        assert_eq!(estimate_frame_count(2.0, 1.0, 10.0), 1);
+        assert_eq!(estimate_frame_count(0.0, f64::NAN, 10.0), 1);
+        assert_eq!(frame_source_ms(1.5, 0, 5.0), 1500);
+        assert_eq!(frame_source_ms(1.5, 3, 5.0), 2100);
+        assert_eq!(frame_source_ms(0.0, 1, 3.0), 333);
+        assert_eq!(frame_source_ms(0.0, 2, 3.0), 667);
+    }
+
+    #[test]
     fn normalizes_and_groups_frame_edits() {
         let bright = ImageAdjustments {
             brightness: Some(40),
