@@ -2247,14 +2247,19 @@ fn render_gif(
 
 #[tauri::command]
 fn cancel_render(state: State<'_, RenderState>, task_id: String) -> CommandResult<()> {
-    let process = state
-        .inner()
-        .processes
-        .lock()
-        .map_err(|_| app_error("TASK_STATE_UNAVAILABLE", "渲染任务状态暂时不可用。"))?
-        .get(&task_id)
-        .cloned()
-        .ok_or_else(|| app_error("TASK_NOT_FOUND", "渲染任务不存在或已经结束。"))?;
+    let process = {
+        let processes = state
+            .inner()
+            .processes
+            .lock()
+            .map_err(|_| app_error("TASK_STATE_UNAVAILABLE", "渲染任务状态暂时不可用。"))?;
+        match processes.get(&task_id) {
+            Some(process) => process.clone(),
+            // A frame extraction that has not started FFmpeg yet stops on its own.
+            None if frames::cancel_pending_frame_task(&task_id) => return Ok(()),
+            None => return Err(app_error("TASK_NOT_FOUND", "渲染任务不存在或已经结束。")),
+        }
+    };
     process.cancelled.store(true, Ordering::SeqCst);
     let mut child = process
         .child

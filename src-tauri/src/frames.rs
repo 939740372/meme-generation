@@ -347,34 +347,62 @@ pub(crate) fn use_graph_file_if_needed(
     }
 }
 
-/// Extraction task ids currently in use, so two extractions can never share a directory.
-static ACTIVE_FRAME_TASKS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Extraction tasks in progress (id and cancel flag), so two extractions can never
+/// share a directory and a cancel that arrives before FFmpeg starts is not lost.
+/// Lock order everywhere: `RenderState::processes`, then this list.
+static ACTIVE_FRAME_TASKS: Mutex<Vec<(String, Arc<AtomicBool>)>> = Mutex::new(Vec::new());
 
-struct TaskReservation(String);
+fn active_frame_tasks() -> MutexGuard<'static, Vec<(String, Arc<AtomicBool>)>> {
+    ACTIVE_FRAME_TASKS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+struct TaskReservation {
+    task_id: String,
+    /// Shared with the task's `ManagedProcess` once FFmpeg runs.
+    cancelled: Arc<AtomicBool>,
+}
 
 impl TaskReservation {
     fn acquire(state: &RenderState, task_id: &str) -> CommandResult<Self> {
-        let mut active = ACTIVE_FRAME_TASKS.lock().unwrap_or_else(PoisonError::into_inner);
-        let running = state
+        let processes = state
             .processes
             .lock()
-            .map_err(|_| app_error("TASK_STATE_UNAVAILABLE", "渲染任务状态暂时不可用。"))?
-            .contains_key(task_id);
-        if running || active.iter().any(|id| id == task_id) {
+            .map_err(|_| app_error("TASK_STATE_UNAVAILABLE", "渲染任务状态暂时不可用。"))?;
+        let mut active = active_frame_tasks();
+        if processes.contains_key(task_id) || active.iter().any(|(id, _)| id == task_id) {
             return Err(app_error("INVALID_TASK_ID", "该任务 ID 正在使用中。"));
         }
-        active.push(task_id.to_string());
-        Ok(Self(task_id.to_string()))
+        let cancelled = Arc::new(AtomicBool::new(false));
+        active.push((task_id.to_string(), cancelled.clone()));
+        Ok(Self {
+            task_id: task_id.to_string(),
+            cancelled,
+        })
     }
 }
 
 impl Drop for TaskReservation {
     fn drop(&mut self) {
-        ACTIVE_FRAME_TASKS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|id| id != &self.0);
+        active_frame_tasks().retain(|(id, _)| id != &self.task_id);
     }
+}
+
+/// `cancel_render` for an extraction whose FFmpeg process is not registered
+/// yet (still probing the input): flags it so it stops before or right after
+/// spawning. Call with `RenderState::processes` locked. Returns whether the id
+/// belongs to such a task.
+pub(crate) fn cancel_pending_frame_task(task_id: &str) -> bool {
+    match active_frame_tasks().iter().find(|(id, _)| id == task_id) {
+        Some((_, cancelled)) => {
+            cancelled.store(true, Ordering::SeqCst);
+            true
+        }
+        None => false,
+    }
+}
+
+fn cancelled_error() -> AppError {
+    app_error("CANCELLED", "抽帧已取消。")
 }
 
 fn fill_source_size(plan: &mut RenderPlan, media: &MediaInfo) {
@@ -524,7 +552,7 @@ fn run_extract_frames(
     report: &dyn Fn(f32, &str),
 ) -> CommandResult<FrameSetResult> {
     validate_task_id(task_id)?;
-    let _reservation = TaskReservation::acquire(state, task_id)?;
+    let reservation = TaskReservation::acquire(state, task_id)?;
     let media = probe_media(Path::new(&plan.input_path))?;
     fill_source_size(&mut plan, &media);
     validate_frame_source(&plan, &media)?;
@@ -543,16 +571,23 @@ fn run_extract_frames(
     let pattern = path_to_string(&guard.path().join("frame_%05d.jpg"))?;
     let args = extract_args(&plan, cached_hardware_info(), pattern);
 
+    if reservation.cancelled.load(Ordering::SeqCst) {
+        return Err(cancelled_error());
+    }
     let mut child = spawn_ffmpeg(&args)?;
     let stdout = child.stdout.take();
     let errors = spawn_last_line_reader(child.stderr.take());
     let process = ManagedProcess {
         child: Arc::new(Mutex::new(child)),
-        cancelled: Arc::new(AtomicBool::new(false)),
+        cancelled: reservation.cancelled.clone(),
     };
     if let Err(error) = register_process(state, task_id, &process) {
         kill_and_reap(&process);
         return Err(error);
+    }
+    if process.cancelled.load(Ordering::SeqCst) {
+        // Cancelled between the check above and the registration.
+        kill_and_reap(&process);
     }
     report(0.0, "正在抽帧…");
     // Progress lines end when FFmpeg exits or is killed by cancel_render.
@@ -571,7 +606,7 @@ fn run_extract_frames(
 
     // Every early return below drops `guard`, which deletes the frames directory.
     if process.cancelled.load(Ordering::SeqCst) {
-        return Err(app_error("CANCELLED", "抽帧已取消。"));
+        return Err(cancelled_error());
     }
     match outcome {
         WaitOutcome::Exited(status) if status.success() => {}
@@ -865,7 +900,13 @@ mod tests {
             TaskReservation::acquire(&state, "frames-dup").err().unwrap().code,
             "INVALID_TASK_ID"
         );
+        // A cancel before FFmpeg is registered reaches the reservation.
+        assert!(!first.cancelled.load(Ordering::SeqCst));
+        assert!(cancel_pending_frame_task("frames-dup"));
+        assert!(first.cancelled.load(Ordering::SeqCst));
+        assert!(!cancel_pending_frame_task("frames-other"));
         drop(first);
+        assert!(!cancel_pending_frame_task("frames-dup"));
         assert!(TaskReservation::acquire(&state, "frames-dup").is_ok());
     }
 
@@ -1274,6 +1315,19 @@ mod tests {
         assert_close(&fast_lumas, &every_other, 3);
         release_frames_in(&root, &fast.dir).unwrap();
         assert!(!Path::new(&fast.dir).exists());
+
+        // Cancelling (what cancel_render does) as soon as FFmpeg runs removes the frames.
+        let cancel = |_: f32, _: &str| {
+            let processes = state.processes.lock().unwrap();
+            if let Some(process) = processes.get("frames-it-cancel") {
+                process.cancelled.store(true, Ordering::SeqCst);
+                let _ = process.child.lock().unwrap().kill();
+            }
+        };
+        let cancelled = run_extract_frames(&state, plan.clone(), "frames-it-cancel", &root, &cancel);
+        assert_eq!(cancelled.err().unwrap().code, "CANCELLED");
+        assert!(!root.join(FRAMES_DIR).join("frames-it-cancel").exists());
+        assert!(state.processes.lock().unwrap().is_empty());
 
         // Preview of frame 7, without and with frame edits (graph file).
         let png = dir.join("preview.png");
