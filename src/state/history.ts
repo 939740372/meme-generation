@@ -22,12 +22,12 @@ import {
   outputPath,
   outputWidth,
 } from "./exportSettings";
-import { frameSpanFromPlanLayer, resetFrameEditor, restoreFrameEditsFromPlan } from "./frames";
+import { exitFrameMode, frameMode, frameSpanFromPlanLayer, resetFrameEditor, restoreFrameEditsFromPlan } from "./frames";
 import { inputPath, media } from "./media";
 import { setupVideoPreview } from "./playback";
 import { isDesktop } from "./session";
 import { imagePath, imagePreviewUrl, imageWidth, imageX, imageY, useImage } from "./sticker";
-import { activeLayerId, textLayers, useText } from "./textLayers";
+import { activeLayerId, clearLayerFrameSpans, textLayers, useText } from "./textLayers";
 import { endSecs, startSecs } from "./timeline";
 import { showToast } from "./ui";
 import { buildRenderPlan } from "./workspace";
@@ -66,12 +66,20 @@ export async function loadHistoryPlan(record: ExportRecord): Promise<void> {
   const p = record.plan;
   if (!p) return;
 
+  // 载入参数会改写逐帧模式锁定的截取范围、帧率、宽度与视频预设：先回到剪辑模式（design §2.1）
+  if (frameMode.value === "frames") {
+    exitFrameMode();
+    showToast("已返回剪辑模式以载入参数", "info");
+  }
+
   if (p.inputPath && (!media.value || media.value.path !== p.inputPath)) {
     if (isDesktop.value) {
       try {
         const probed = await probeMedia(p.inputPath);
-        // 换到另一个视频：退出逐帧模式并释放帧目录（逐帧修改随后由计划恢复）
+        // 换到另一个视频：退出逐帧模式并释放帧目录（逐帧修改随后由计划恢复）；保留的文字图层
+        // 变为全部帧图层（显示范围锚定在旧视频的源时间上，与 chooseVideo 一致）
         resetFrameEditor();
+        clearLayerFrameSpans();
         media.value = probed;
         inputPath.value = p.inputPath;
         setupVideoPreview(p.inputPath);
@@ -80,6 +88,7 @@ export async function loadHistoryPlan(record: ExportRecord): Promise<void> {
       }
     } else {
       resetFrameEditor();
+      clearLayerFrameSpans();
       inputPath.value = p.inputPath;
     }
   }

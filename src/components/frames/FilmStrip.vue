@@ -5,8 +5,8 @@
 // - 点击选择，Shift+点击从锚点扩展选区；当前帧变化时自动滚动到可见区域（播放中与减弱动效时不平滑滚动）。
 // 键盘：listbox 本身可聚焦（aria-activedescendant 指向当前帧），← → / Shift / Home / End / 空格由 state/keyboard.ts
 // 全局处理，本组件不再拦截方向键。
-// 性能：600 帧时只为视口附近的缩略图渲染 <img>（同时 loading="lazy"），其余只显示底色；每项 v-memo，
-// 播放中只有当前帧、选区与视口边缘变化的项重新渲染。
+// 性能：600 帧时只为视口附近的缩略图渲染 <img>（同时 loading="lazy"），其余只显示底色；每项按原始值 v-memo
+// （label 已含帧号、源时间与全部编辑标记），播放、拖动画质滑块与输入文字时只有内容变化的项重新渲染。
 import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from "vue";
 import { EyeOff, SlidersHorizontal, Sparkles, Type } from "@lucide/vue";
 import { vTooltip } from "@/components/ui";
@@ -256,7 +256,7 @@ const placeholderText = computed(() => {
           v-for="item in items"
           :id="optionId(item.k)"
           :key="item.k"
-          v-memo="[item, item.k === currentFrame, isSelected(item.k), isNear(item.index), thumbWidth]"
+          v-memo="[item.k, item.url, item.label, item.badges.skipped, item.k === currentFrame, isSelected(item.k), isNear(item.index), thumbWidth]"
           class="film-thumb"
           :class="{
             'is-current': item.k === currentFrame,

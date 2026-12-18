@@ -126,7 +126,11 @@ export function handleDeleteTemplate(id: string): void {
   showToast("模板已删除");
 }
 
-export function applyTemplate(tpl: MemeTemplate): void {
+/**
+ * 套用模板到当前图层。keepExportPreset：不套用模板推荐的导出预设（逐帧模式锁定尺寸与帧率时由调用方传入；
+ * 本模块层级低于 frames.ts，不能直接读取逐帧模式）。
+ */
+export function applyTemplate(tpl: MemeTemplate, options: { keepExportPreset?: boolean } = {}): void {
   useText.value = true;
   if (!text.value.trim() || text.value === "输入文字") {
     text.value = tpl.textStyle.defaultText || "输入文字";
@@ -159,9 +163,12 @@ export function applyTemplate(tpl: MemeTemplate): void {
     textY.value = Math.max(8, Math.min(Math.max(8, media.value.height - scaledSize), rawY));
   }
 
+  let presetSkipped = false;
   if (tpl.suggestedPresetId) {
     const p = PRESETS.find((item) => item.id === tpl.suggestedPresetId);
-    if (p) applyPreset(p);
+    // 逐帧模式锁定导出预设（宽度、帧率）：只套用文字样式与格式
+    if (p && options.keepExportPreset) presetSkipped = true;
+    else if (p) applyPreset(p);
   }
   if (tpl.suggestedFormat) {
     setExportFormat(tpl.suggestedFormat);
@@ -169,5 +176,9 @@ export function applyTemplate(tpl: MemeTemplate): void {
 
   activeInspectorTab.value = "text";
   isDrawerOpen.value = false;
-  showToast(`已套用「${tpl.name}」模板到当前图层`);
+  showToast(
+    presetSkipped
+      ? `已套用「${tpl.name}」的文字样式；逐帧模式中导出预设已锁定，未改变尺寸与帧率`
+      : `已套用「${tpl.name}」模板到当前图层`,
+  );
 }

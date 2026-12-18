@@ -3,7 +3,7 @@
 // “存为模板”按钮在 AssetPanel 头部（原抽屉头部 L4346–4355）。内置模板不可删除，自定义模板显示删除按钮。
 import { Trash2, WandSparkles } from "@lucide/vue";
 import { UiBadge, UiButton, UiIconButton, vTooltip } from "@/components/ui";
-import { allTemplatesList, applyTemplate, handleDeleteTemplate } from "@/state";
+import { allTemplatesList, applyTemplate, handleDeleteTemplate, isFrameModeLocked } from "@/state";
 </script>
 
 <template>
@@ -56,7 +56,7 @@ import { allTemplatesList, applyTemplate, handleDeleteTemplate } from "@/state";
               size="sm"
               variant="tonal"
               :icon="WandSparkles"
-              @click="applyTemplate(tpl)"
+              @click="applyTemplate(tpl, { keepExportPreset: isFrameModeLocked })"
             >
               套用模板
             </UiButton>

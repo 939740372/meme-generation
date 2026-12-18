@@ -310,7 +310,7 @@ export async function prepareFrameExport(
     return confirmAction({
       title: "原声不会随跳过/定格同步",
       message:
-        "跳过与定格只改变画面节奏，MP4 保留的原视频声音仍按原始片段播放，可能与画面错位。如不需要原声，可在“媒体”中关闭“保留原视频声音”。",
+        "跳过与定格只改变画面节奏，MP4 保留的原视频声音仍按原始片段播放，可能与画面错位。如不需要原声，可在“素材”中关闭“保留原视频声音”。",
       confirmLabel: purpose === "export" ? "仍然导出" : "仍然加入队列",
     });
   }

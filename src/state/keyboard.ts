@@ -9,7 +9,7 @@
 //
 // 逐帧模式（frame-editor design §2.1，焦点不在输入框时；剪辑模式的行为不变）：
 // - ← / → 上一帧 / 下一帧，Home / End 首帧 / 末帧，按住 Shift 扩展选区（按住不放可连续翻帧）；
-// - 空格播放 / 暂停逐帧播放（焦点规则与剪辑模式相同）；
+// - 空格播放 / 暂停逐帧播放（焦点规则与剪辑模式相同；指针点击后留在分段、标签页、滑块上的焦点不接管空格）；
 // - Esc 依次：关闭弹出层（控件库关闭层栈）→ 退出精确渲染 → 选区收拢到当前帧，都没有时再收起素材面板。
 // 导航键与焦点来源：经键盘导航获得焦点、自行处理方向键的控件（分段、标签页、下拉触发器、胶片条等）照常
 // 使用方向键（它们 preventDefault，冒泡阶段的全局处理器跳过）；指针操作后留在这类控件上的焦点不接管导航键，
@@ -55,6 +55,9 @@ const FRAME_NAVIGATION_KEYS = new Set(["ArrowLeft", "ArrowRight", "Home", "End"]
 
 /** 不使用方向键 / Home / End / Esc 的原生 input 类型：焦点在其上时逐帧快捷键照常生效。 */
 const NON_EDITING_INPUT_TYPES = new Set(["checkbox", "button", "submit", "reset", "image", "file", "color"]);
+
+/** 指针点击后留有焦点、自身处理空格的单选类控件：逐帧模式中空格仍切换播放（捕获阶段）。 */
+const POINTER_SPACE_SELECTOR = "[role='radio'], [role='tab']";
 
 /** 胶片条等列表框：自行把方向键映射为选择帧，捕获阶段不抢先处理。 */
 const LISTBOX_SELECTOR = "[role='listbox'], [role='option']";
@@ -145,16 +148,35 @@ function navigateFrames(e: KeyboardEvent): void {
 }
 
 /**
- * 捕获阶段（先于控件自身的 keydown）：逐帧模式中，指针操作后留在分段、标签页、下拉触发器等控件上的焦点
- * 不接管导航键。否则在点击即聚焦按钮的 WebView2 上，点选单帧特效“反色”后按 → 会把所选帧改成“复古”，
+ * 捕获阶段（先于控件自身的 keydown）：逐帧模式中，指针操作后留在分段、标签页、下拉触发器、滑块等控件上的焦点
+ * 不接管导航键（滑块也不接管 Esc；分段、标签页与滑块不接管空格）。否则在点击即聚焦按钮的 WebView2 上，点选单帧特效“反色”后按 → 会把所选帧改成“复古”，
  * 点“逐帧”后按 ← 会退出逐帧模式。经键盘导航获得焦点的控件、输入框、胶片条（listbox）和打开的弹出层不受影响，
  * 由控件自己处理或交给冒泡阶段的 handleKeydown。
  */
 function handleFrameNavigationCapture(e: KeyboardEvent): void {
-  if (frameMode.value !== "frames" || e.defaultPrevented || e.isComposing || !isFrameNavigationKey(e)) return;
+  if (frameMode.value !== "frames" || e.defaultPrevented || e.isComposing) return;
+  if (e.altKey || e.ctrlKey || e.metaKey) return;
   const target = getKeyTarget(e);
-  if (!target || target === keyboardFocusedElement) return;
-  if (isEditingTarget(target) || target.closest(LISTBOX_SELECTOR) || hasDismissLayer()) return;
+  if (!target || target === keyboardFocusedElement || hasDismissLayer()) return;
+  // 指针拖动后留在滑块上的焦点：方向键 / Home / End 翻帧、Esc 收拢选区、空格播放，而不是改动所选帧的取值
+  const pointerRange = target instanceof HTMLInputElement && target.type === "range";
+  if (e.code === "Space") {
+    // 分段（如刚点过的“逐帧”）、标签页与滑块不接管空格：与按钮一样切换逐帧播放
+    if (!pointerRange && !target.closest(POINTER_SPACE_SELECTOR)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (!e.repeat) toggleFramePlayback();
+    return;
+  }
+  if (e.key === "Escape") {
+    if (pointerRange && handleFrameEscape()) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+    return;
+  }
+  if (!isFrameNavigationKey(e)) return;
+  if ((isEditingTarget(target) && !pointerRange) || target.closest(LISTBOX_SELECTOR)) return;
   e.preventDefault();
   e.stopPropagation();
   navigateFrames(e);

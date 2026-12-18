@@ -167,7 +167,7 @@ const rangeBadges = computed(() => new Map(textLayers.value.map((layer) => [laye
 const rangeFrameCount = computed(() => frameTiming.value.frameCount);
 const canEditRange = computed(() => Boolean(media.value && activeLayer.value) && rangeFrameCount.value >= 1);
 /** “使用当前选择”：只有逐帧模式中有帧集时选区才有意义。 */
-const canUseSelection = computed(() => frameMode.value === "frames" && frameCount.value > 0);
+const canUseSelection = computed(() => frameMode.value === "frames" && frameCount.value > 0 && selectionInfo.value !== null);
 
 const rangeMode = computed<RangeMode>(() => (activeLayer.value?.frameSpan ? "frames" : "all"));
 const activeFrameNumbers = computed(() => (activeLayer.value ? layerFrameNumbers(activeLayer.value) : null));

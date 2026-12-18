@@ -1,5 +1,6 @@
 // 单个导出任务的启动/取消，以及桌面端渲染事件分发（单任务 / 批量队列）。
 import { ref } from "vue";
+import type { TaskStatus } from "@/lib/catalog";
 import {
   cancelRender,
   listenForRenderEvents,
@@ -67,8 +68,19 @@ export async function startRender(): Promise<void> {
     } catch (error) {
       if (attempt === 0 && parseCommandError(error).code === "FRAME_EDITS_STALE") {
         invalidateFrameSet();
+        renderingPlan = null;
+        // 重新校准期间不保持“正在渲染”：prepareFrameExport 结束后恢复的是这里的状态
+        status.value = "ready";
+        statusMessage.value = "帧集已过期，正在重新校准逐帧修改…";
         if (await prepareFrameExport("export", { skipConfirm: true })) {
           continue;
+        }
+        // 校准失败或取消时 prepareFrameExport 已写入 failed / cancelled；其余（全部跳过、超过帧数上限）在这里结束
+        const after = status.value as TaskStatus;
+        if (after !== "failed" && after !== "cancelled") {
+          status.value = "failed";
+          statusMessage.value = "源视频已变化，重新校准后无法导出，导出没有开始。";
+          errorMessage.value = "重新抽帧后逐帧修改不再适用（例如全部帧被跳过或超过帧数上限），请检查逐帧修改后重试。";
         }
         return;
       }

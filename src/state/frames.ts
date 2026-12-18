@@ -351,13 +351,20 @@ export const editedFrameCount = computed(() => {
 /** 源时间超出当前截取范围、暂停生效的逐帧编辑数（按源时间去重）。 */
 export const outOfRangeEditCount = computed(() => resolvedFrameEdits.value.outOfRangeCount);
 
+/**
+ * 只用于显示的范围换算：帧号有效时按真实帧数；只有预计值时真实帧数可能多 1 帧，按 N + 1 换算，
+ * 避免落在真实末帧上的图层被误报为“导出时忽略”（导出前会校准并包含它）。
+ */
+function displaySpanRange(span: FrameSpan, timing: FrameTiming & { exact: boolean }): { start: number; end: number } | null {
+  const count = timing.exact ? timing.frameCount : timing.frameCount + 1;
+  return spanToRange(span, timing.startSecs, timing.sampleFps, count);
+}
+
 /** 显示范围与当前片段没有交集、导出时被剔除的文字图层数。 */
 export const outOfRangeTextLayerCount = computed(() => {
   const timing = frameTiming.value;
-  return textLayers.value.filter(
-    (layer) =>
-      layer.frameSpan && spanToRange(layer.frameSpan, timing.startSecs, timing.sampleFps, timing.frameCount) === null,
-  ).length;
+  return textLayers.value.filter((layer) => layer.frameSpan && displaySpanRange(layer.frameSpan, timing) === null)
+    .length;
 });
 
 /** 输出顺序的播放序列（跳过的帧被排除、定格重复、倒放反序；每步 frameStepMs）。 */
@@ -570,10 +577,11 @@ export function isLayerVisibleAtPlayhead(layer: CanvasTextLayer): boolean {
 export function layerFrameNumbers(layer: CanvasTextLayer): { from: number; to: number } | null {
   if (!layer.frameSpan) return null;
   const timing = frameTiming.value;
-  const range = spanToRange(layer.frameSpan, timing.startSecs, timing.sampleFps, timing.frameCount);
-  if (!range) return null;
-  const a = displayIndex(range.start, timing.frameCount, isFrameReversed.value) + 1;
-  const b = displayIndex(range.end, timing.frameCount, isFrameReversed.value) + 1;
+  const range = displaySpanRange(layer.frameSpan, timing);
+  if (!range || timing.frameCount < 1) return null;
+  const n = timing.frameCount;
+  const a = displayIndex(clampFrameIndex(range.start, n), n, isFrameReversed.value) + 1;
+  const b = displayIndex(clampFrameIndex(range.end, n), n, isFrameReversed.value) + 1;
   return { from: Math.min(a, b), to: Math.max(a, b) };
 }
 
@@ -593,7 +601,7 @@ export function setLayerFrameNumbers(layerId: string, from: number, to: number):
 
 /** “使用当前选择”：图层显示范围 = 当前选区。 */
 export function setLayerFrameSpanToSelection(layerId: string): void {
-  if (!frameSet.value) return;
+  if (!frameSet.value || !hasBrowsableFrames.value) return;
   const timing = frameTiming.value;
   setLayerFrameSpan(layerId, rangeToSpan(selection.value, timing.startSecs, timing.sampleFps));
   dismissExactPreview();
@@ -618,7 +626,7 @@ function outputCentreInSource(): { x: number; y: number } {
  * 达到 16 个图层时提示并返回 null，否则返回新图层 id。
  */
 export function addTextForSelection(): string | null {
-  if (!frameSet.value) return null;
+  if (!frameSet.value || !hasBrowsableFrames.value) return null;
   if (textLayers.value.length >= MAX_TEXT_LAYERS) {
     showToast(`文字图层最多 ${MAX_TEXT_LAYERS} 个`, "error");
     return null;
@@ -677,7 +685,8 @@ function triState(onCount: number, total: number): TriState {
 /** 所选帧的信息与取值（多帧取值不同时为 mixed）；没有帧集时为 null。 */
 export const selectionInfo = computed<FrameSelectionInfo | null>(() => {
   const n = frameCount.value;
-  if (n < 1) return null;
+  // 抽帧中 / 失败 / 帧文件丢失时旧帧集不可见，不能再编辑它（检查器显示对应的空状态）
+  if (n < 1 || !hasBrowsableFrames.value) return null;
   const start = clampFrameIndex(selection.value.start, n);
   const end = clampFrameIndex(selection.value.end, n);
   const resolved = resolvedFrameEdits.value;
@@ -914,6 +923,7 @@ async function runExtraction(job: ExtractionJob): Promise<ExtractionOutcome> {
       frameExtraction.value = { ...idleExtraction(), message: "已取消抽帧。" };
       return "cancelled";
     }
+    pauseFrames();
     frameExtraction.value = { ...idleExtraction(), status: "failed", error: readableError(error) };
     return "failed";
   } finally {
@@ -952,6 +962,9 @@ function extract(options: {
     promise: Promise.resolve<ExtractionOutcome>("failed"),
   };
   activeJob = job;
+  // 抽帧中旧帧集不再显示：停止逐帧播放与精确渲染
+  pauseFrames();
+  dismissExactPreview();
   frameExtraction.value = {
     status: "extracting",
     progress: 0,
@@ -1089,6 +1102,8 @@ export function resetFrameEditor(options: { clearEdits?: boolean } = {}): void {
 /** 帧图片加载失败（抽帧目录被外部删除）：舞台显示失败占位与“重新抽帧”。 */
 export function reportFrameImageError(): void {
   if (frameExtraction.value.status === "extracting" || frameExtraction.value.status === "failed") return;
+  pauseFrames();
+  dismissExactPreview();
   frameExtraction.value = {
     ...idleExtraction(),
     status: "failed",
@@ -1103,7 +1118,7 @@ export function reportFrameImageError(): void {
 /** 点击选择帧 k；extend（Shift+点击）时从锚点扩展选区。会暂停逐帧播放。 */
 export function selectFrame(k: number, options: { extend?: boolean } = {}): void {
   const n = frameCount.value;
-  if (n < 1) return;
+  if (n < 1 || !hasBrowsableFrames.value) return;
   pauseFrames();
   const target = clampFrameIndex(k, n);
   if (options.extend) {
@@ -1119,7 +1134,7 @@ export function selectFrame(k: number, options: { extend?: boolean } = {}): void
 /** 按显示顺序移动当前帧（← = −1，→ = +1）；extend（Shift）时扩展选区。 */
 export function stepFrame(delta: number, options: { extend?: boolean } = {}): void {
   const n = frameCount.value;
-  if (n < 1) return;
+  if (n < 1 || !hasBrowsableFrames.value) return;
   const reverse = isFrameReversed.value;
   const target = clampFrameIndex(displayIndex(currentFrame.value, n, reverse) + Math.trunc(delta), n);
   selectFrame(displayIndex(target, n, reverse), options);
@@ -1128,14 +1143,14 @@ export function stepFrame(delta: number, options: { extend?: boolean } = {}): vo
 /** 首帧（显示顺序第 1 帧，Home）。 */
 export function goToFirstFrame(options: { extend?: boolean } = {}): void {
   const n = frameCount.value;
-  if (n < 1) return;
+  if (n < 1 || !hasBrowsableFrames.value) return;
   selectFrame(displayIndex(0, n, isFrameReversed.value), options);
 }
 
 /** 末帧（显示顺序最后一帧，End）。 */
 export function goToLastFrame(options: { extend?: boolean } = {}): void {
   const n = frameCount.value;
-  if (n < 1) return;
+  if (n < 1 || !hasBrowsableFrames.value) return;
   selectFrame(displayIndex(n - 1, n, isFrameReversed.value), options);
 }
 
@@ -1189,11 +1204,18 @@ function playbackPositionOf(steps: PlaybackStep[], frame: number): number {
   return after < 0 ? steps.length - 1 : after - 1;
 }
 
+/** 播放中当前帧前进：选区随之收拢到当前帧，暂停后检查器与编辑作用于画面上的帧。 */
+function showPlaybackFrame(frame: number): void {
+  currentFrame.value = frame;
+  selectionAnchor.value = frame;
+  if (selection.value.start !== frame || selection.value.end !== frame) selection.value = { start: frame, end: frame };
+}
+
 function playbackTick(): void {
   playbackTimer = null;
   if (!isFramePlaying.value) return;
   const steps = playbackSequence.value;
-  if (!frameSet.value || steps.length === 0) {
+  if (!frameSet.value || !hasBrowsableFrames.value || steps.length === 0) {
     pauseFrames();
     return;
   }
@@ -1210,7 +1232,7 @@ function playbackTick(): void {
     next = 0;
   }
   playbackPosition = next;
-  currentFrame.value = steps[next].frame;
+  showPlaybackFrame(steps[next].frame);
   // 后台标签页被节流后不补放积压的帧
   nextStepAt = Math.max(nextStepAt, now() - 250) + steps[next].durationMs;
   schedulePlaybackTick();
@@ -1219,7 +1241,7 @@ function playbackTick(): void {
 /** 从当前帧开始按输出顺序播放；当前帧是输出末帧时从头播放。所有帧都被跳过时不播放。 */
 export function playFrames(): void {
   const steps = playbackSequence.value;
-  if (!frameSet.value || steps.length === 0) return;
+  if (!frameSet.value || !hasBrowsableFrames.value || steps.length === 0) return;
   dismissExactPreview();
   if (playbackTimer) clearTimeout(playbackTimer);
   const current = currentFrame.value;
@@ -1234,7 +1256,7 @@ export function playFrames(): void {
   }
   playbackPosition = position;
   isFramePlaying.value = true;
-  currentFrame.value = steps[position].frame;
+  showPlaybackFrame(steps[position].frame);
   nextStepAt = now() + steps[position].durationMs;
   schedulePlaybackTick();
 }
@@ -1271,7 +1293,7 @@ function selectionFrames(): number[] {
 /** 编辑使用的时间基准：当前帧集（逐帧模式）。 */
 function editTiming(): FrameTiming | null {
   const set = frameSet.value;
-  if (!set) return null;
+  if (!set || !hasBrowsableFrames.value) return null;
   return { startSecs: set.startSecs, sampleFps: set.sampleFps, frameCount: set.frameCount };
 }
 
@@ -1287,8 +1309,17 @@ export function setSelectionSkipped(skipped: boolean): boolean {
   const next = updateFrameEdits(frameEditsBySource.value, "skipped", selectionFrames(), timing, () =>
     skipped ? true : undefined,
   );
-  if (skipped && timingSummary(timing.frameCount, resolveFrameEdits(next, timing)).keptFrames < 1) {
+  const summary = timingSummary(timing.frameCount, resolveFrameEdits(next, timing));
+  if (skipped && summary.keptFrames < 1) {
     showToast("至少需要保留 1 帧，不能跳过全部帧", "error");
+    return false;
+  }
+  // 取消跳过会让这些帧上暂不生效的定格重新生效：与定格一样检查输出帧数上限
+  if (!skipped && summary.outputFrames > MAX_OUTPUT_FRAMES) {
+    showToast(
+      `取消跳过后导出总帧数将达到 ${summary.outputFrames}，超过 ${MAX_OUTPUT_FRAMES} 帧上限，请先降低这些帧的定格倍数`,
+      "error",
+    );
     return false;
   }
   commitEdits(next);
@@ -1448,13 +1479,25 @@ export function restoreFrameEditsFromDraft(raw: unknown): void {
 const EXACT_PREVIEW_DEBOUNCE_MS = 200;
 let exactPreviewSeq = 0;
 let exactPreviewTimer: ReturnType<typeof setTimeout> | null = null;
+/** 进行中的 render_frame_preview 的 taskId（退出或被新请求取代时 cancel_render）。 */
+let exactPreviewTaskId: string | null = null;
 
-/** 退出精确渲染（并丢弃进行中的请求结果）。 */
+/** 退出精确渲染：丢弃进行中的请求结果并停止其 FFmpeg 进程。 */
 export function dismissExactPreview(): void {
   exactPreviewSeq += 1;
   if (exactPreviewTimer) {
     clearTimeout(exactPreviewTimer);
     exactPreviewTimer = null;
+  }
+  const running = exactPreviewTaskId;
+  exactPreviewTaskId = null;
+  if (running) {
+    try {
+      // 已结束时 Rust 返回 TASK_NOT_FOUND，忽略
+      void cancelRender(running).catch(() => {});
+    } catch {
+      // 非桌面端：没有进行中的任务
+    }
   }
   if (exactPreview.value) exactPreview.value = null;
 }
@@ -1487,11 +1530,16 @@ async function runExactPreview(seq: number, frame: number): Promise<void> {
     exactPreview.value = { frame, dataUrl: "", loading: false, error: "导出计划尚未就绪，请稍后重试。" };
     return;
   }
+  const taskId = `preview-${Date.now().toString(36)}-${++frameTaskSeq}`;
+  exactPreviewTaskId = taskId;
   try {
-    const dataUrl = await renderFramePreview(framePlanBuilder(), frame);
+    const dataUrl = await renderFramePreview(framePlanBuilder(), frame, taskId);
+    if (exactPreviewTaskId === taskId) exactPreviewTaskId = null;
     if (seq !== exactPreviewSeq || exactPreview.value?.frame !== frame) return;
     exactPreview.value = { frame, dataUrl, loading: false, error: "" };
   } catch (error) {
+    if (exactPreviewTaskId === taskId) exactPreviewTaskId = null;
+    // 被取代或退出的请求（含被取消的 CANCELLED）不显示结果
     if (seq !== exactPreviewSeq || exactPreview.value?.frame !== frame) return;
     exactPreview.value = { frame, dataUrl: "", loading: false, error: readableError(error) };
     const code = error instanceof DesktopCommandError ? error.code : parseCommandError(error).code;
