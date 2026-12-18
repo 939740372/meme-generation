@@ -1,6 +1,6 @@
 # 设计文档：逐帧预览与精修 (frame-editor)
 
-- 状态：verifying
+- 状态：ready-to-merge
 - Feature slug：frame-editor
 - 分支：feature/frame-editor
 - 负责人：Claude (AI pair programmer)

@@ -1,6 +1,6 @@
 # 详细实现文档：逐帧预览与精修 (frame-editor)
 
-- 状态：verifying
+- 状态：ready-to-merge
 - Feature slug：frame-editor
 - 分支：feature/frame-editor（基于 feature/modern-desktop-ui 堆叠，见 §3.1）
 - 负责人：Claude (AI pair programmer)
@@ -224,16 +224,22 @@
 
 ## 5. 自测记录
 
-- 环境：（待填写）
-- 日期：（待填写）
-- git diff --check：（待填写）
-- pnpm build：（待填写）
-- 前端单元测试：（待填写）
-- Rust check：（待填写）
-- Rust 单元/集成测试：（待填写）
-- 桌面冒烟：（待填写）
-- 功能验收：（待填写）
-- 未覆盖平台：（待填写）
+- 环境：macOS 27.3 arm64（Apple Silicon），Node 22.22.0，pnpm 11.17.0，rustc/cargo 1.100.0，sidecar FFmpeg 9.0.2。
+- 日期：2026-12-18（分支 `feature/frame-editor`，已变基到 `feature/modern-desktop-ui`）。
+- git diff --check：无输出；git status --short：干净。
+- pnpm install --frozen-lockfile：Already up to date。
+- pnpm build（vue-tsc + vite）：通过。
+- 前端单元测试 `pnpm test:unit`：66 passed，0 failed。
+- Rust check `cargo check --locked`：通过，无警告。
+- Rust 单元/集成测试：`cargo test` 94 passed，23 ignored；`cargo test -- --ignored --test-threads=2` 23 passed（真实 sidecar FFmpeg）。
+- 桌面冒烟（`pnpm tauri:dev`，原生 WebView + 真实 IPC）：用临时脚本（未提交，运行后已移除）驱动状态 API。运行前快照 localStorage，结束后原样恢复。步骤与结果：
+  - 导入 `sample.mp4`（3 s 片段，12 fps）→ 进入逐帧：真实 `extract_frames` 抽出 36 帧，签名 `v2:…:36`，帧目录位于 `$TMPDIR/meme-studio-501/instances/{pid}-{nanos}/frames/{taskId}-1`。
+  - 胶片条缩略图经 asset 协议加载：可见的 22 张全部加载成功（`naturalWidth > 0`）。
+  - 跳过第 4 帧、第 11 帧定格 ×3、第 16 帧反色、为第 21 帧添加文字；精确渲染返回 PNG data URL。
+  - 导出 GIF：状态 completed；ffprobe 计得 37 帧（36 − 1 跳过 + 2 定格），320×180，与预期一致。
+  - 日志无 panic、无错误。用信号结束进程时不会触发退出钩子，残留的实例目录由下次启动的过期实例清理处理。正常退出时的清理已由 Rust 测试覆盖。
+- 功能验收：浏览器验收共 42 项，38 项通过；发现的 1 项失败和 2 项部分通过均已修复或在 design §2.1 中说明；“Rust 反序列化实际计划”改由提交 `723a05b` 中的 fixture 测试覆盖。详见下方“前端自测”。
+- 未覆盖平台：Windows、Linux（无可用主机；Unix 临时目录权限逻辑已有单元测试，Windows 文件锁行为未实测）。
 
 ### 前端数据层自测（数据层阶段）
 

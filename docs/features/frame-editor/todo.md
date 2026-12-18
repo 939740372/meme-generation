@@ -1,6 +1,6 @@
 # 细化 TODO：逐帧预览与精修 (frame-editor)
 
-- 状态：verifying
+- 状态：ready-to-merge
 - Feature slug：frame-editor
 - 分支：feature/frame-editor
 - 负责人：Claude (AI pair programmer)
@@ -14,37 +14,37 @@
 - [x] 完成 requirements.md：FR-01 ~ FR-17、非功能需求、验收标准
 - [x] 完成 design.md：滤镜顺序、数据模型、命令契约、临时目录与安全
 - [x] 完成 implementation.md：文件计划、迁移与全局行为变化、测试计划
-- [ ] 在 feature 分支提交五份文档与 TODO.md（`docs: plan frame editor`）
+- [x] 在 feature 分支提交五份文档与 TODO.md（`docs: plan frame editor`）
 
 ## 2. Rust 纯逻辑（`src-tauri/src/frame_edits.rs`）
 
-- [ ] 定义 `FrameRange`、`FrameOverride`、`FrameHold`、`FrameEdits`（camelCase，可选字段带默认值）；完成条件：旧计划 JSON 反序列化不变
-- [ ] 实现 `merge_runs`、`enable_expr`、`not_enable_expr`；完成条件：`[3,4,5,9]` → `'between(n,3,5)+between(n,9,9)'`
-- [ ] 实现 `timing_chain`（删后序号、`settb=1/F`、`setpts`、`fps=F/M`、`tpad`）；完成条件：与 research 实验 4/5 的链逐字一致
-- [ ] 实现 `effect_filter` 四种特效与 `speed_class`、`frame_signature`
-- [ ] 实现 `validate_frame_edits`：越界、重复、跳过且定格、全部跳过、repeat ∉ [2,60]、输出 > 3600 帧、未知特效、画质越界、签名不一致；完成条件：每种错误有单元测试
+- [x] 定义 `FrameRange`、`FrameOverride`、`FrameHold`、`FrameEdits`（camelCase，可选字段带默认值）；完成条件：旧计划 JSON 反序列化不变
+- [x] 实现 `merge_runs`、`enable_expr`、`not_enable_expr`；完成条件：`[3,4,5,9]` → `'between(n,3,5)+between(n,9,9)'`
+- [x] 实现 `timing_chain`（删后序号、`settb=1/F`、`setpts`、`fps=F/M`、`tpad`）；完成条件：与 research 实验 4/5 的链逐字一致
+- [x] 实现 `effect_filter` 四种特效与 `speed_class`、`frame_signature`
+- [x] 实现 `validate_frame_edits`：越界、重复、跳过且定格、全部跳过、repeat ∉ [2,60]、输出 > 3600 帧、未知特效、画质越界、签名不一致；完成条件：每种错误有单元测试
 
 ## 3. Rust 滤镜图与导出
 
-- [ ] `RenderPlan.frame_edits`、`TextOverlay.frame_range`、`ImageAdjustments: Hash`；`scale_text_overlay` 改为结构体更新语法
-- [ ] 抽取 `base_chain`、`drawtext_filter`（合并 5 份副本）、`image_adjustment_parts`；完成条件：既有测试在仅修改有意修复断言的前提下全绿
-- [ ] 修复 B1：`setpts=0.5*PTS` 移到 `fps` 之前
-- [ ] 修复 B4：GIF 调色板支路 `tpad=stop=1:stop_mode=add:color=black`
-- [ ] 修复 B5：`escape_drawtext` + `expansion=none`；更新相关断言
-- [ ] 修复 B6：WebP 高级文字尾部 `null[vout]`
-- [ ] 注入全局画质 `not(覆盖)`、覆盖组、单帧特效、文字 `enable`（含逐字 overlay）、时序链、尾部 `reverse`
-- [ ] 文字图层上限 6 → 16；新增逐帧校验与签名校验
-- [ ] `-/filter_complex <file>`：存在逐帧修改或 > 8 KiB 时启用；`TempDirGuard` 在进程退出后删除；`task_id` 在 spawn 前生成
-- [ ] 进度：解析 `frame=`，用预计输出帧数计算；无逐帧修改时按速度系数修正时长
+- [x] `RenderPlan.frame_edits`、`TextOverlay.frame_range`、`ImageAdjustments: Hash`；`scale_text_overlay` 改为结构体更新语法
+- [x] 抽取 `base_chain`、`drawtext_filter`（合并 5 份副本）、`image_adjustment_parts`；完成条件：既有测试在仅修改有意修复断言的前提下全绿
+- [x] 修复 B1：`setpts=0.5*PTS` 移到 `fps` 之前
+- [x] 修复 B4：GIF 调色板支路 `tpad=stop=1:stop_mode=add:color=black`
+- [x] 修复 B5：`escape_drawtext` + `expansion=none`；更新相关断言
+- [x] 修复 B6：WebP 高级文字尾部 `null[vout]`
+- [x] 注入全局画质 `not(覆盖)`、覆盖组、单帧特效、文字 `enable`（含逐字 overlay）、时序链、尾部 `reverse`
+- [x] 文字图层上限 6 → 16；新增逐帧校验与签名校验
+- [x] `-/filter_complex <file>`：存在逐帧修改或 > 8 KiB 时启用；`TempDirGuard` 在进程退出后删除；`task_id` 在 spawn 前生成
+- [x] 进度：解析 `frame=`，用预计输出帧数计算；无逐帧修改时按速度系数修正时长
 
 ## 4. Rust 任务与命令（`src-tauri/src/frames.rs`）
 
-- [ ] 实例根目录 + `.lock` 排他锁；`sweep_stale_instances` 在 setup 中执行；退出时删除本实例目录
-- [ ] `extract_frames`（async + spawn_blocking）：基础链抽帧、登记进程以支持 `cancel_render`、`frames_progress` 事件、统计文件数、返回签名
-- [ ] `release_frames`：canonicalize + 前缀校验；非法路径返回 `INVALID_FRAMES_DIR`
-- [ ] `render_frame_preview`：`select='eq(n,K)'` + PNG 管道输出 + 30s 超时
-- [ ] `run()` 改为 `.build()?.run()`，`RunEvent::Exit` 终止全部子进程
-- [ ] 注册三条新命令
+- [x] 实例根目录 + `.lock` 排他锁；`sweep_stale_instances` 在 setup 中执行；退出时删除本实例目录
+- [x] `extract_frames`（async + spawn_blocking）：基础链抽帧、登记进程以支持 `cancel_render`、`frames_progress` 事件、统计文件数、返回签名
+- [x] `release_frames`：canonicalize + 前缀校验；非法路径返回 `INVALID_FRAMES_DIR`
+- [x] `render_frame_preview`：`select='eq(n,K)'` + PNG 管道输出 + 30s 超时
+- [x] `run()` 改为 `.build()?.run()`，`RunEvent::Exit` 终止全部子进程
+- [x] 注册三条新命令
 
 ## 5. Rust 测试
 
@@ -86,13 +86,13 @@
 - [x] 执行 `git diff --check`
 - [x] 执行 `pnpm install`、`pnpm build`、`pnpm test:unit`
 - [x] 执行 `cargo check --locked`、`cargo test`、`cargo test -- --ignored`
-- [ ] 完成 `pnpm tauri:dev` 冒烟（或记录阻塞原因）——由编排方单独执行
+- [x] 完成 `pnpm tauri:dev` 冒烟（见 implementation.md §5）
 - [x] 将真实结果写入 implementation.md §5
 
 ## 9. 合并准备
 
-- [ ] 同步五份 feature 文档状态和内容（已统一为 verifying；冒烟后再更新）
-- [ ] 同步根目录 TODO.md
-- [ ] 检查敏感文件、用户媒体和生成物未进入提交
-- [ ] 确认工作区和 diff 范围清晰
+- [x] 同步五份 feature 文档状态和内容（已统一为 verifying；冒烟后再更新）
+- [x] 同步根目录 TODO.md
+- [x] 检查敏感文件、用户媒体和生成物未进入提交
+- [x] 确认工作区和 diff 范围清晰
 - [ ] 推送与 PR 需用户确认（先合并 modern-desktop-ui，再 rebase 本分支）
