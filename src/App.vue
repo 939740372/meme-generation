@@ -23,6 +23,7 @@ import {
   hwAccelInfo,
   installCropWatchers,
   installDraftAutosave,
+  installFocusOriginTracking,
   installPlaybackWatchers,
   installStickerWatchers,
   loadHistoryFromStorage,
@@ -52,7 +53,11 @@ installCropWatchers(); // watch(crop.x/y/width/height)
 installPlaybackWatchers(); // watch(startSecs)
 installDraftAutosave(); // watch([36 个源]) → watch(textLayers, deep) → watch(imageAdjustments, deep)
 
+// 空格快捷键需要知道按钮焦点来自键盘还是指针（见 state/keyboard.ts）
+let stopFocusOriginTracking: (() => void) | null = null;
+
 onMounted(async () => {
+  stopFocusOriginTracking = installFocusOriginTracking();
   try {
     loadTemplates();
     loadHistoryFromStorage();
@@ -76,6 +81,7 @@ onBeforeUnmount(() => {
   disposeSfxAudioPlayer();
   stopListening.value?.();
   window.removeEventListener("keydown", handleKeydown);
+  stopFocusOriginTracking?.();
   clearToastTimer();
 });
 </script>
