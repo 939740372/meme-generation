@@ -475,7 +475,10 @@ fn parse_ratio(value: &str) -> Option<f64> {
     value.parse::<f64>().ok()
 }
 
-fn probe_media(path: &Path) -> CommandResult<MediaInfo> {
+/// Reads a media file's first video stream with ffprobe. `duration_secs` is 0
+/// when the file declares no duration, as animated WebP files written by
+/// FFmpeg do (the `webp_anim` demuxer reports none).
+fn probe_video(path: &Path) -> CommandResult<MediaInfo> {
     validate_input_file(path)?;
     let path_string = path_to_string(path)?;
     let ffprobe_bin = resolve_binary("ffprobe");
@@ -547,7 +550,7 @@ fn probe_media(path: &Path) -> CommandResult<MediaInfo> {
                 .and_then(|format| json_number(format.get("duration")))
         })
         .filter(|value| value.is_finite() && *value > 0.0)
-        .ok_or_else(|| app_error("MEDIA_PROBE_INVALID", "无法读取视频时长。"))?;
+        .unwrap_or(0.0);
     let format = document
         .get("format")
         .and_then(|format| format.get("format_name"))
@@ -570,6 +573,17 @@ fn probe_media(path: &Path) -> CommandResult<MediaInfo> {
         fps,
         has_audio,
     })
+}
+
+/// `probe_video` of a source video, which must declare its duration (time
+/// ranges are checked against it).
+fn probe_media(path: &Path) -> CommandResult<MediaInfo> {
+    let media = probe_video(path)?;
+    if media.duration_secs > 0.0 {
+        Ok(media)
+    } else {
+        Err(app_error("MEDIA_PROBE_INVALID", "无法读取视频时长。"))
+    }
 }
 
 fn check_has_audio_stream(ffprobe_bin: &Path, path: &str) -> bool {
@@ -2166,7 +2180,9 @@ fn run_render(
         }
     };
 
-    if let Err(error) = probe_media(&output_path) {
+    // The output must be readable with a video stream; its duration is not
+    // required (animated WebP declares none).
+    if let Err(error) = probe_video(&output_path) {
         emit_failed(&emit, task_id, "OUTPUT_NOT_READABLE", error.message);
         let _ = fs::remove_file(output_path);
         return;
