@@ -84,3 +84,10 @@
   /* 层级 */
   --z-canvas-overlay: 5; --z-panel: 10; --z-popover: 1000; --z-modal: 1100; --z-toast: 1200; --z-tooltip: 1300;
 }
+
+/* 窄窗口（< 1200px）收窄素材面板，素材面板打开时画布舞台仍 ≥ 420px：1120 − 52 − 264 − 344 − 24 = 436 */
+@media (max-width: 1199px) {
+  :root {
+    --asset-panel-w: 264px;
+  }
+}

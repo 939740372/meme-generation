@@ -211,7 +211,7 @@
 
 - 根容器 CSS Grid：`grid-template-rows: var(--topbar-h) minmax(0,1fr) var(--statusbar-h)`，`grid-template-columns: var(--rail-w) auto minmax(0,1fr) var(--inspector-w)`；外层 `overflow: hidden`，只有检查器主体、素材面板主体、长列表内部滚动。
 - 素材面板宽度 0 ↔ 288px 过渡（`--dur-3`），收起时不可聚焦（`inert`/`v-show`）。
-- 画布舞台最小宽度 420px；窗口 < 1280px 且素材面板打开时，检查器保持 344px，画布收缩。
+- 画布舞台最小宽度 420px；窗口 < 1280px 且素材面板打开时，检查器保持 344px，画布收缩；窗口 < 1200px 时素材面板收窄为 264px（`tokens.css` 媒体查询），保证最小窗口 1120×720 下舞台约 436px。
 - 画布凹槽 `--surface-stage`，媒体区域投影 `--shadow-md`；透明区域棋盘格保持。
 
 ### 8.6 画布交互保持项（功能性样式）
