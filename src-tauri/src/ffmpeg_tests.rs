@@ -1423,3 +1423,324 @@ fn frame_counts_include_the_last_source_frame() {
     assert_eq!(result.err().map(|error| error.code).as_deref(), Some("TOO_MANY_FRAMES"));
     assert_eq!(fs::read_dir(root.join(frames::FRAMES_DIR)).unwrap().count(), 0, "no frames are left");
 }
+
+// ---------------------------------------------------------------------------
+// Contract fixtures: the plans the frame editor really sends
+//
+// The `render_gif` arguments below were captured verbatim from
+// `window.__MOCK_LOG__` during the browser walk of the frame editor
+// (docs/features/frame-editor/implementation.md §4): the plan the UI builds
+// with `buildRenderPlan` for `sample.mp4` (8 s, 1280×720, 30 fps, with audio).
+// The tests deserialize them as captured (frontend-only keys such as a text
+// layer's `frameSpan` must be ignored), swap only `inputPath`/`outputPath`
+// for a generated clip of the same shape, recompute the frame-set signature
+// for that file and export with the sidecar. Frame indices are kept as sent
+// (0-based source order): the clip has the same length, size and frame rate.
+
+/// (1) clip mode before any frame work: no frame edits, no text.
+const CAPTURED_PLAIN: &str = r#"{"plan":{"inputPath":"/tmp/meme-ui-harness/sample.mp4","outputPath":"/tmp/meme-ui-harness/sample-meme.gif","format":"gif","includeAudio":true,"hwAccel":"auto","startSecs":0,"endSecs":3,"crop":null,"outputWidth":320,"fps":12,"quality":"medium","imageAdjustments":null,"textOverlay":null,"textLayers":null,"imageOverlay":null,"hasAudio":true,"bgmOverlay":null,"sourceWidth":1280,"sourceHeight":720}}"#;
+
+/// (1b) after 清除全部逐帧修改, with the formerly ranged layer back on 全部帧:
+/// no `frameEdits`, `frameRange` or `frameSpan` keys at all.
+const CAPTURED_CLEARED: &str = r##"{"plan":{"inputPath":"/tmp/meme-ui-harness/sample.mp4","outputPath":"/tmp/meme-ui-harness/sample_0.0s-3.0s.gif","format":"gif","includeAudio":true,"hwAccel":"auto","startSecs":0,"endSecs":3,"crop":null,"outputWidth":320,"fps":12,"quality":"medium","imageAdjustments":null,"textOverlay":{"id":"layer-1","text":"表情工坊","x":438,"y":562,"size":101,"color":"#ffffff","strokeWidth":7,"strokeColor":"#000000","useBox":false,"boxColor":"#000000","boxOpacity":0.6,"visible":true,"rotation":0,"arcRadius":0,"isItalic":false,"shadowOffset":0,"shadowColor":"#000000"},"textLayers":[{"id":"layer-1","text":"表情工坊","x":438,"y":562,"size":101,"color":"#ffffff","strokeWidth":7,"strokeColor":"#000000","useBox":false,"boxColor":"#000000","boxOpacity":0.6,"visible":true,"rotation":0,"arcRadius":0,"isItalic":false,"shadowOffset":0,"shadowColor":"#000000"},{"id":"layer-1797592927760-1","text":"逐帧文字","x":470,"y":318,"size":85,"color":"#ffffff","strokeWidth":5,"strokeColor":"#000000","useBox":false,"boxColor":"#000000","boxOpacity":0.6,"visible":true,"rotation":0,"arcRadius":0,"isItalic":false,"shadowOffset":0,"shadowColor":"#000000"}],"imageOverlay":null,"hasAudio":true,"bgmOverlay":null,"sourceWidth":1280,"sourceHeight":720}}"##;
+
+/// (2) skips 1–2, hold ×3 on frame 12, hold ×5 on the last frame (36),
+/// brightness 20 on frame 20, invert on frame 15, text on frames 9–11
+/// (display numbers; the plan carries 0-based indices).
+const CAPTURED_EDITED: &str = r##"{"plan":{"inputPath":"/tmp/meme-ui-harness/sample.mp4","outputPath":"/tmp/meme-ui-harness/sample-meme.gif","format":"gif","includeAudio":true,"hwAccel":"auto","startSecs":0,"endSecs":3,"crop":null,"outputWidth":320,"fps":12,"quality":"medium","imageAdjustments":null,"textOverlay":{"id":"layer-1","text":"表情工坊","x":438,"y":562,"size":101,"color":"#ffffff","strokeWidth":7,"strokeColor":"#000000","useBox":false,"boxColor":"#000000","boxOpacity":0.6,"visible":true,"rotation":0,"arcRadius":0,"isItalic":false,"shadowOffset":0,"shadowColor":"#000000"},"textLayers":[{"id":"layer-1","text":"表情工坊","x":438,"y":562,"size":101,"color":"#ffffff","strokeWidth":7,"strokeColor":"#000000","useBox":false,"boxColor":"#000000","boxOpacity":0.6,"visible":true,"rotation":0,"arcRadius":0,"isItalic":false,"shadowOffset":0,"shadowColor":"#000000"},{"id":"layer-1797592927760-1","text":"逐帧文字","x":470,"y":318,"size":85,"color":"#ffffff","strokeWidth":5,"strokeColor":"#000000","useBox":false,"boxColor":"#000000","boxOpacity":0.6,"visible":true,"rotation":0,"arcRadius":0,"isItalic":false,"shadowOffset":0,"shadowColor":"#000000","frameRange":{"start":8,"end":10},"frameSpan":{"startMs":667,"endMs":833}}],"imageOverlay":null,"hasAudio":true,"bgmOverlay":null,"sourceWidth":1280,"sourceHeight":720,"frameEdits":{"frameCount":36,"signature":"v2:306612:1797507385160:0:3000:12:normal:36","overrides":[{"frame":14,"effect":"invert"},{"frame":19,"adjustments":{"brightness":20,"contrast":0,"saturation":0,"sharpen":0,"blur":0,"hue":0,"vignette":false}}],"skippedFrames":[0,1],"holds":[{"frame":11,"repeat":3},{"frame":35,"repeat":5}]}}}"##;
+
+/// (3) the same edits with the slow05x preset.
+const CAPTURED_SLOW: &str = r##"{"plan":{"inputPath":"/tmp/meme-ui-harness/sample.mp4","outputPath":"/tmp/meme-ui-harness/sample-meme.gif","format":"gif","includeAudio":true,"hwAccel":"auto","startSecs":0,"endSecs":3,"crop":null,"outputWidth":320,"fps":12,"quality":"medium","videoFilter":"slow05x","imageAdjustments":null,"textOverlay":{"id":"layer-1","text":"表情工坊","x":438,"y":562,"size":101,"color":"#ffffff","strokeWidth":7,"strokeColor":"#000000","useBox":false,"boxColor":"#000000","boxOpacity":0.6,"visible":true,"rotation":0,"arcRadius":0,"isItalic":false,"shadowOffset":0,"shadowColor":"#000000"},"textLayers":[{"id":"layer-1","text":"表情工坊","x":438,"y":562,"size":101,"color":"#ffffff","strokeWidth":7,"strokeColor":"#000000","useBox":false,"boxColor":"#000000","boxOpacity":0.6,"visible":true,"rotation":0,"arcRadius":0,"isItalic":false,"shadowOffset":0,"shadowColor":"#000000"},{"id":"layer-1797592927760-1","text":"逐帧文字","x":470,"y":318,"size":85,"color":"#ffffff","strokeWidth":5,"strokeColor":"#000000","useBox":false,"boxColor":"#000000","boxOpacity":0.6,"visible":true,"rotation":0,"arcRadius":0,"isItalic":false,"shadowOffset":0,"shadowColor":"#000000","frameRange":{"start":8,"end":10},"frameSpan":{"startMs":667,"endMs":833}}],"imageOverlay":null,"hasAudio":true,"bgmOverlay":null,"sourceWidth":1280,"sourceHeight":720,"frameEdits":{"frameCount":36,"signature":"v2:306612:1797507385160:0:3000:12:slow05x:36","overrides":[{"frame":14,"effect":"invert"},{"frame":19,"adjustments":{"brightness":20,"contrast":0,"saturation":0,"sharpen":0,"blur":0,"hue":0,"vignette":false}}],"skippedFrames":[0,1],"holds":[{"frame":11,"repeat":3},{"frame":35,"repeat":5}]}}}"##;
+
+/// (4) the same edits with the reverse preset (same frame set as normal speed).
+const CAPTURED_REVERSE: &str = r##"{"plan":{"inputPath":"/tmp/meme-ui-harness/sample.mp4","outputPath":"/tmp/meme-ui-harness/sample-meme.gif","format":"gif","includeAudio":true,"hwAccel":"auto","startSecs":0,"endSecs":3,"crop":null,"outputWidth":320,"fps":12,"quality":"medium","videoFilter":"reverse","imageAdjustments":null,"textOverlay":{"id":"layer-1","text":"表情工坊","x":438,"y":562,"size":101,"color":"#ffffff","strokeWidth":7,"strokeColor":"#000000","useBox":false,"boxColor":"#000000","boxOpacity":0.6,"visible":true,"rotation":0,"arcRadius":0,"isItalic":false,"shadowOffset":0,"shadowColor":"#000000"},"textLayers":[{"id":"layer-1","text":"表情工坊","x":438,"y":562,"size":101,"color":"#ffffff","strokeWidth":7,"strokeColor":"#000000","useBox":false,"boxColor":"#000000","boxOpacity":0.6,"visible":true,"rotation":0,"arcRadius":0,"isItalic":false,"shadowOffset":0,"shadowColor":"#000000"},{"id":"layer-1797592927760-1","text":"逐帧文字","x":470,"y":318,"size":85,"color":"#ffffff","strokeWidth":5,"strokeColor":"#000000","useBox":false,"boxColor":"#000000","boxOpacity":0.6,"visible":true,"rotation":0,"arcRadius":0,"isItalic":false,"shadowOffset":0,"shadowColor":"#000000","frameRange":{"start":8,"end":10},"frameSpan":{"startMs":667,"endMs":833}}],"imageOverlay":null,"hasAudio":true,"bgmOverlay":null,"sourceWidth":1280,"sourceHeight":720,"frameEdits":{"frameCount":36,"signature":"v2:306612:1797507385160:0:3000:12:normal:36","overrides":[{"frame":14,"effect":"invert"},{"frame":19,"adjustments":{"brightness":20,"contrast":0,"saturation":0,"sharpen":0,"blur":0,"hue":0,"vignette":false}}],"skippedFrames":[0,1],"holds":[{"frame":11,"repeat":3},{"frame":35,"repeat":5}]}}}"##;
+
+/// The arguments of `render_gif` as the frontend invokes it (`{ plan }`).
+#[derive(serde::Deserialize)]
+struct RenderGifArgs {
+    plan: RenderPlan,
+}
+
+fn captured_plan(json: &str) -> RenderPlan {
+    serde_json::from_str::<RenderGifArgs>(json)
+        .unwrap_or_else(|error| panic!("the captured plan does not deserialize: {error}"))
+        .plan
+}
+
+/// Source frames whose two pixels are unique (digits 0–9 each).
+const CONTRACT_INDEXED: usize = 100;
+
+/// A clip shaped like the harness's sample.mp4: 8 s, 1280×720, 30 fps H.264
+/// (lossless) with an AAC track. Source frame i shows `i mod 10` on the left
+/// half and `(i div 10) mod 10` on the right half as luma 20 + 20·digit, so
+/// two pixels tell which of the first 100 frames (3.33 s) a frame shows.
+struct ContractClip {
+    input: PathBuf,
+    /// Read-back pixel pair of source frames 0..CONTRACT_INDEXED.
+    source: Vec<(u8, u8)>,
+}
+
+impl ContractClip {
+    fn new(clip: &Clip) -> Self {
+        let input = clip.path("sample.mp4");
+        ffmpeg(&[
+            "-f", "lavfi", "-i",
+            "color=c=black:s=128x72:r=30:d=8,format=yuv420p,\
+             geq=lum='20+20*if(lt(X,64),mod(N,10),mod(floor(N/10),10))':cb=128:cr=128,\
+             scale=1280:720:flags=neighbor",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=8",
+            "-c:v", "libx264", "-qp", "0", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+            path_str(&input),
+        ]);
+        let mut source = Self::pixel_pairs(&input);
+        assert_eq!(source.len(), 240, "8 s at 30 fps");
+        source.truncate(CONTRACT_INDEXED);
+        ContractClip { input, source }
+    }
+
+    /// Pixels at (¼ width, ½ height) and (¾ width, ½ height) of every frame:
+    /// clear of the captured text layers at any output size.
+    fn pixel_pairs(path: &Path) -> Vec<(u8, u8)> {
+        let track = |x: &str| {
+            ffmpeg(&[
+                "-i", path_str(path), "-map", "0:v:0", "-fps_mode", "passthrough",
+                "-vf", &format!("format=gray,crop=1:1:{x}:ih/2"), "-f", "rawvideo", "-pix_fmt", "gray", "-",
+            ])
+        };
+        let (left, right) = (track("iw/4"), track("iw*3/4"));
+        assert_eq!(left.len(), right.len());
+        left.into_iter().zip(right).collect()
+    }
+
+    /// Source frame a pixel pair shows, if any (pairs are ≥ 20 levels apart).
+    fn decode(&self, (left, right): (u8, u8)) -> Option<u32> {
+        let (index, distance) = self
+            .source
+            .iter()
+            .map(|&(l, r)| u32::from(l.abs_diff(left)) + u32::from(r.abs_diff(right)))
+            .enumerate()
+            .min_by_key(|&(_, distance)| distance)?;
+        (distance <= 8).then_some(index as u32)
+    }
+
+    /// The captured plan with only the paths swapped and, if it has frame
+    /// edits, the signature recomputed for this file. The captured signature
+    /// must agree in everything that does not depend on the file itself.
+    fn adopt(&self, clip: &Clip, captured: &RenderPlan, output: &str) -> RenderPlan {
+        let mut plan = captured.clone();
+        plan.input_path = path_str(&self.input).to_string();
+        plan.output_path = path_str(&clip.path(output)).to_string();
+        let source = plan_without_edits(&plan);
+        if let Some(edits) = plan.frame_edits.as_mut() {
+            let ours = frame_edits::plan_frame_signature(&source, edits.frame_count).unwrap();
+            let theirs: Vec<&str> = edits.signature.split(':').collect();
+            let mine: Vec<&str> = ours.split(':').collect();
+            assert_eq!(theirs.len(), 8, "captured signature {:?}", edits.signature);
+            assert_eq!(theirs[0], mine[0], "signature version");
+            assert_eq!(theirs[3..], mine[3..], "signature {:?} vs {ours:?}", edits.signature);
+            edits.signature = ours;
+        }
+        plan
+    }
+}
+
+fn plan_without_edits(plan: &RenderPlan) -> RenderPlan {
+    RenderPlan { frame_edits: None, ..plan.clone() }
+}
+
+/// Exports one captured plan through `start_render` and checks the output
+/// frame by frame against the frame set extraction gives for it.
+fn check_captured_plan(name: &str, json: &str) {
+    if !ffmpeg_available() {
+        return;
+    }
+    let captured = captured_plan(json);
+    let clip = Clip::new(name);
+    let contract = ContractClip::new(&clip);
+    let root = clip.root();
+    let plan = contract.adopt(&clip, &captured, &format!("{name}.gif"));
+    let media = probe_media(&contract.input).unwrap();
+    assert!(media.has_audio && media.width == 1280 && media.height == 720);
+    validate_render_plan(&plan, &media)
+        .unwrap_or_else(|error| panic!("{name}: validate_render_plan: {} {}", error.code, error.message));
+
+    // The frame set the editor was working on: 36 frames at 12 fps (slow05x
+    // samples at the output rate too, reverse samples like normal speed).
+    let set = frames::run_extract_frames(&clip.state, plan_without_edits(&plan), &format!("contract-{name}"), &root, &|_, _| {})
+        .unwrap_or_else(|error| panic!("{name}: extract_frames: {} {}", error.code, error.message));
+    let n = set.frame_count;
+    assert_eq!(n, 36, "{name}: frame set size");
+    let shows: Vec<u32> = set
+        .frames
+        .iter()
+        .map(|frame| {
+            let pair = ContractClip::pixel_pairs(Path::new(&frame.path))[0];
+            contract.decode(pair).unwrap_or_else(|| panic!("{name}: frame {} shows {pair:?}", frame.index))
+        })
+        .collect();
+    assert!(shows.windows(2).all(|pair| pair[0] < pair[1]), "{name}: source order {shows:?}");
+    let edits = plan.frame_edits.clone().unwrap_or_else(|| frame_set(&plan, n));
+    assert_eq!(edits.frame_count, n, "{name}: frameCount sent by the editor");
+    assert_eq!(edits.signature, set.signature, "{name}: the signature extraction returns");
+
+    let reverse = plan.video_filter.as_deref() == Some("reverse");
+    let holds: Vec<(u32, u32)> = edits.holds.iter().map(|hold| (hold.frame, hold.repeat)).collect();
+    let sequence = expected_sequence(n, &edits.skipped_frames, &holds, reverse);
+    let kept = n as usize - edits.skipped_frames.len();
+    let held: usize = holds.iter().map(|&(_, repeat)| repeat as usize - 1).sum();
+    assert_eq!(sequence.len(), kept + held);
+
+    let output = export(&clip, plan.clone());
+    assert_eq!(counted_frames(&output), sequence.len(), "{name}: frame count");
+
+    // GIF stores centiseconds: 1/12 s alternates between 8 and 9 cs.
+    let frame_secs = if plan.video_filter.as_deref() == Some("slow05x") { 2.0 } else { 1.0 } / f64::from(plan.fps);
+    let durations = frame_durations(&output);
+    assert_eq!(durations.len(), sequence.len(), "{name}: durations {durations:?}");
+    assert!(
+        durations.iter().all(|duration| (duration - frame_secs).abs() <= 0.0105),
+        "{name}: every frame lasts {frame_secs}s: {durations:?}"
+    );
+    let total: f64 = durations.iter().sum();
+    assert!((total - frame_secs * sequence.len() as f64).abs() <= 0.011, "{name}: total {total}s");
+
+    // Which frame each output frame shows, and the colour edits on top.
+    let pairs = ContractClip::pixel_pairs(&output);
+    assert_eq!(pairs.len(), sequence.len());
+    for (k, (&frame, &(left, right))) in sequence.iter().zip(&pairs).enumerate() {
+        let (l, r) = contract.source[shows[frame as usize] as usize];
+        let context = format!("{name}: output frame {k} (frame-set index {frame}) shows ({left}, {right}), source ({l}, {r})");
+        match edits.overrides.iter().find(|item| item.frame == frame) {
+            None => assert_eq!(contract.decode((left, right)), Some(shows[frame as usize]), "{context}"),
+            Some(item) if item.effect.as_deref() == Some("invert") => assert!(
+                (i32::from(left) + i32::from(l) - 255).abs() <= 20 && (i32::from(right) + i32::from(r) - 255).abs() <= 20,
+                "{context}: inverted"
+            ),
+            Some(item) => {
+                assert_eq!(item.adjustments.as_ref().and_then(|a| a.brightness), Some(20), "{context}");
+                assert!(left >= l.saturating_add(12) && right >= r.saturating_add(12), "{context}: brightened");
+            }
+        }
+    }
+
+    // Colour edits and the ranged text change exactly their frames (in
+    // source order; reverse plays them back to front) and nothing else,
+    // bit for bit, before the palette.
+    if let Some(edits) = &plan.frame_edits {
+        let untimed = FrameEdits { skipped_frames: Vec::new(), holds: Vec::new(), ..edits.clone() };
+        let candidate = RenderPlan { frame_edits: Some(untimed.clone()), ..plan.clone() };
+        let reference = RenderPlan {
+            text_layers: plan
+                .text_layers
+                .clone()
+                .map(|layers| layers.into_iter().filter(|layer| layer.frame_range.is_none()).collect()),
+            frame_edits: Some(FrameEdits { overrides: Vec::new(), ..untimed }),
+            ..plan.clone()
+        };
+        let mut changed: Vec<u32> = edits.overrides.iter().map(|item| item.frame).collect();
+        for layer in plan.text_layers.iter().flatten() {
+            if let Some(range) = &layer.frame_range {
+                changed.extend(range.start..=range.end);
+            }
+        }
+        let mut changed: Vec<usize> =
+            changed.into_iter().map(|frame| if reverse { n - 1 - frame } else { frame } as usize).collect();
+        changed.sort_unstable();
+        changed.dedup();
+        let frames = graph_frames(&candidate, &pre_encoder_graph(&candidate), "rgb24");
+        let base = graph_frames(&reference, &pre_encoder_graph(&reference), "rgb24");
+        assert_eq!(base.len(), n as usize, "{name}: graph frames");
+        assert_only_changed(&frames, &base, &changed, name);
+    }
+    frames::release_frames_in(&root, &set.dir).unwrap();
+}
+
+#[test]
+#[ignore = "runs the FFmpeg sidecar"]
+fn captured_plan_without_frame_edits_renders() {
+    check_captured_plan("captured-plain", CAPTURED_PLAIN);
+}
+
+#[test]
+#[ignore = "runs the FFmpeg sidecar"]
+fn captured_plan_after_clearing_frame_edits_renders() {
+    check_captured_plan("captured-cleared", CAPTURED_CLEARED);
+}
+
+#[test]
+#[ignore = "runs the FFmpeg sidecar"]
+fn captured_plan_with_frame_edits_renders() {
+    check_captured_plan("captured-edited", CAPTURED_EDITED);
+}
+
+#[test]
+#[ignore = "runs the FFmpeg sidecar"]
+fn captured_plan_with_frame_edits_renders_with_slow05x() {
+    check_captured_plan("captured-slow", CAPTURED_SLOW);
+}
+
+#[test]
+#[ignore = "runs the FFmpeg sidecar"]
+fn captured_plan_with_frame_edits_renders_with_reverse() {
+    check_captured_plan("captured-reverse", CAPTURED_REVERSE);
+}
+
+/// The captured JSON with `edit` applied to its plan object.
+fn edited_json(json: &str, edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>)) -> String {
+    let mut value: serde_json::Value = serde_json::from_str(json).unwrap();
+    edit(value["plan"].as_object_mut().unwrap());
+    value.to_string()
+}
+
+/// Without frame edits the export is exactly what it was before the frame
+/// editor: a missing `frameEdits`, `"frameEdits": null` and the edited plan
+/// with its edits and ranges removed give byte-identical graphs and args.
+/// Needs no FFmpeg (the graph is only built).
+#[test]
+fn captured_plans_without_frame_edits_build_identical_graphs() {
+    let graph = |plan: &RenderPlan| build_filter_graph_with_font(plan, Some("/fonts/test.ttf"));
+    let args = |plan: &RenderPlan| build_ffmpeg_args_with_hw(plan, &no_hw());
+    for json in [CAPTURED_PLAIN, CAPTURED_CLEARED] {
+        let absent = captured_plan(json);
+        assert!(absent.frame_edits.is_none());
+        let null = captured_plan(&edited_json(json, |plan| {
+            plan.insert("frameEdits".to_string(), serde_json::Value::Null);
+        }));
+        assert!(null.frame_edits.is_none());
+        assert_eq!(graph(&null), graph(&absent));
+        assert_eq!(args(&null), args(&absent));
+    }
+
+    // The edited plan minus its edits, ranges and spans is the cleared plan.
+    let cleared = captured_plan(CAPTURED_CLEARED);
+    let stripped = captured_plan(&edited_json(CAPTURED_EDITED, |plan| {
+        plan.remove("frameEdits");
+        plan["outputPath"] = cleared.output_path.clone().into();
+        for layer in plan["textLayers"].as_array_mut().unwrap() {
+            let layer = layer.as_object_mut().unwrap();
+            layer.remove("frameRange");
+            layer.remove("frameSpan");
+        }
+    }));
+    assert_eq!(graph(&stripped), graph(&cleared));
+    assert_eq!(args(&stripped), args(&cleared));
+    assert!(!graph(&cleared).contains("enable="), "{}", graph(&cleared));
+
+    // What the edited plans carry: 0-based source-order indices, the ranged
+    // layer's frameRange (frameSpan is frontend-only and ignored), enum
+    // strings the backend knows.
+    for json in [CAPTURED_EDITED, CAPTURED_SLOW, CAPTURED_REVERSE] {
+        let plan = captured_plan(json);
+        let edits = plan.frame_edits.as_ref().expect("frameEdits");
+        assert_eq!(edits.frame_count, 36);
+        assert_eq!(edits.skipped_frames, vec![0, 1]);
+        assert_eq!(edits.holds, vec![FrameHold { frame: 11, repeat: 3 }, FrameHold { frame: 35, repeat: 5 }]);
+        assert_eq!(edits.overrides[0], FrameOverride { frame: 14, effect: Some("invert".to_string()), adjustments: None });
+        assert_eq!(edits.overrides[1].adjustments.as_ref().and_then(|a| a.brightness), Some(20));
+        let layers = plan.text_layers.as_ref().unwrap();
+        assert_eq!(layers[0].frame_range, None);
+        assert_eq!(layers[1].frame_range, Some(FrameRange { start: 8, end: 10 }));
+        let edited = graph(&plan);
+        assert_ne!(edited, graph(&plan_without_edits(&plan)));
+    }
+}
