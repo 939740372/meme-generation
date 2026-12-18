@@ -40,8 +40,8 @@ use crate::{
     BASE64,
 };
 
-const FRAMES_DIR: &str = "frames";
-const GRAPHS_DIR: &str = "graphs";
+pub(crate) const FRAMES_DIR: &str = "frames";
+pub(crate) const GRAPHS_DIR: &str = "graphs";
 const LOCK_FILE: &str = ".lock";
 /// An unlocked `.lock` younger than this is left alone: its instance may be
 /// between creating and locking it.
@@ -323,7 +323,7 @@ fn move_graph_to_file(args: &mut [String], value: usize, root: &Path, task_id: &
 }
 
 /// `move_graph_to_file` under an explicit temp root, when the graph needs a file.
-fn use_graph_file_in(
+pub(crate) fn use_graph_file_in(
     args: &mut [String],
     has_frame_edits: bool,
     root: &Path,
@@ -545,7 +545,7 @@ fn too_many_frames(count: u32) -> AppError {
 }
 
 /// Blocking body of `extract_frames`, writing into `{root}/frames/{task_id}/`.
-fn run_extract_frames(
+pub(crate) fn run_extract_frames(
     state: &RenderState,
     mut plan: RenderPlan,
     task_id: &str,
@@ -702,7 +702,7 @@ fn canonicalize_lenient(path: &Path) -> io::Result<PathBuf> {
 
 /// Deletes `dir` if it lies strictly inside `{root}/frames/` (after resolving
 /// symlinks); a directory that no longer exists is fine.
-fn release_frames_in(root: &Path, dir: &str) -> CommandResult<()> {
+pub(crate) fn release_frames_in(root: &Path, dir: &str) -> CommandResult<()> {
     let invalid = || app_error("INVALID_FRAMES_DIR", "只能释放本次运行创建的抽帧目录。");
     let requested = Path::new(dir);
     if dir.trim().is_empty()
@@ -772,7 +772,7 @@ fn preview_args(plan: &RenderPlan, hw_info: &HardwareAccelerationInfo, graph: St
 
 /// Blocking body of `render_frame_preview`; graph files go under `root` (or
 /// this instance's root when `None`).
-fn run_frame_preview(
+pub(crate) fn run_frame_preview(
     state: &RenderState,
     mut plan: RenderPlan,
     frame_index: u32,
