@@ -806,6 +806,54 @@ fn long_edit_lists_stay_within_ffmpegs_expression_limits() {
 }
 
 // ---------------------------------------------------------------------------
+// Text on the last frame
+
+#[test]
+#[ignore = "runs the FFmpeg sidecar"]
+fn rotated_italic_and_arc_text_reach_the_last_frame() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let clip = Clip::new("last-frame-text");
+    // 0–1.003 s at 15 fps: source frame 20 (1.00 s) gives a 16th frame at
+    // 1.00 s, after the clip duration rounded to 1.00 s.
+    let plan = RenderPlan { end_secs: 1.003, fps: 15, ..clip.plan("mp4", None) };
+    let set = frames::run_extract_frames(&clip.state, plan.clone(), "last-frame-text", &clip.root(), &|_, _| {})
+        .unwrap();
+    assert_eq!(set.frame_count, 16);
+    let edits = FrameEdits { frame_count: 16, signature: set.signature.clone(), ..Default::default() };
+    for (label, layer) in [("rotated", rotated_text()), ("italic", italic_text()), ("arc", arc_text())] {
+        for format in ["mp4", "webp", "gif"] {
+            let context = format!("{label} {format}");
+            let whole = RenderPlan {
+                text_layers: Some(vec![layer.clone()]),
+                end_secs: 1.003,
+                fps: 15,
+                ..clip.plan(format, None)
+            };
+            let output = export(&clip, whole.clone());
+            assert_eq!(counted_frames(&output), 16, "{context}");
+            let centre = lumas(&output);
+            assert!(centre.iter().all(|&value| value >= 220), "{context}: text box on every frame: {centre:?}");
+            fs::remove_file(&output).unwrap();
+
+            // Only on the last frame.
+            let last = RenderPlan {
+                text_layers: Some(vec![ranged(layer.clone(), 15, 15)]),
+                frame_edits: Some(edits.clone()),
+                ..whole
+            };
+            let output = export(&clip, last);
+            let centre = lumas(&output);
+            assert_eq!(centre.len(), 16, "{context}");
+            assert!(centre[15] >= 220 && centre[..15].iter().all(|&value| value < 200), "{context}: {centre:?}");
+            fs::remove_file(&output).unwrap();
+        }
+    }
+    frames::release_frames_in(&clip.root(), &set.dir).unwrap();
+}
+
+// ---------------------------------------------------------------------------
 // drawtext escaping
 
 #[test]

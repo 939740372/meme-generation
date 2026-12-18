@@ -1322,6 +1322,9 @@ fn estimate_text_width(text: &TextOverlay) -> u32 {
     (text.text.chars().map(|c| if c.is_ascii() { 0.6 } else { 1.0 }).sum::<f64>() * text.size as f64).round() as u32
 }
 
+/// Seconds a text pad lasts beyond the clip (see `build_filter_graph_for`).
+const TEXT_PAD_SLACK_SECS: f64 = 60.0;
+
 /// Transparent pad source with centered text, optional shear and rotation.
 /// `rotation` is the already formatted angle in degrees.
 fn text_pad_chain(
@@ -1352,7 +1355,9 @@ fn text_pad_chain(
     chain
 }
 
-/// Overlays a text pad centered at (`cx`, `cy`) on `main`.
+/// Overlays a text pad centered at (`cx`, `cy`) on `main`. With
+/// `eof_action=pass` the output follows the main stream frame by frame (the
+/// pad never adds frames), so the pad must last longer than the clip.
 fn pad_overlay(main: &str, pad: &str, cx: f64, cy: f64, enable: Option<&str>, output: &str) -> String {
     let mut filter = format!("{}{}overlay={:.0}-w/2:{:.0}-h/2:eof_action=pass", main, pad, cx, cy);
     if let Some(enable) = enable {
@@ -1487,7 +1492,7 @@ fn build_filter_graph_for(plan: &RenderPlan, fontfile: Option<&str>, target: Gra
         let mut graph_parts: Vec<String> = vec![format!("[0:v]{}[v0]", source)];
         let mut current_stream = "[v0]".to_string();
         let base_duration = (plan.end_secs - plan.start_secs).max(0.1);
-        let duration = if plan
+        let clip_duration = if plan
             .video_filter
             .as_deref()
             .map(|s| s.trim().eq_ignore_ascii_case("slow05x"))
@@ -1497,6 +1502,12 @@ fn build_filter_graph_for(plan: &RenderPlan, fontfile: Option<&str>, target: Gra
         } else {
             base_duration
         };
+        // A pad that ends before the main stream drops its text from the last
+        // frames: the base chain can emit a frame at or after the clip duration
+        // (the last source frame lasts past `end`) and `{:.2}` rounds down. The
+        // slack covers the last source frame even at very low frame rates;
+        // with eof_action=pass a longer pad adds no frames.
+        let duration = clip_duration + TEXT_PAD_SLACK_SECS;
 
         for (layer_idx, text) in active_layers.iter().enumerate() {
             let layer_no = layer_idx + 1;
@@ -3983,7 +3994,7 @@ mod tests {
         assert_eq!(
             graph_with_test_font(&plan),
             "[0:v]scale=320:-1:flags=lanczos,fps=10[v0];\
-             color=c=black@0.0:s=232x204:d=2.00,format=rgba,\
+             color=c=black@0.0:s=232x204:d=62.00,format=rgba,\
              drawtext=fontfile='/fonts/Test Sans.ttf':expansion=none:text='旋转':fontcolor=0xFFFF00:fontsize=28:x=(w-text_w)/2:y=(h-text_h)/2:box=0,\
              rotate=45*PI/180:c=none:ow=rotw(45*PI/180):oh=roth(45*PI/180)[t_1];\
              [v0][t_1]overlay=68-w/2:64-h/2:eof_action=pass[v_1];[v_1]null[vout]"
@@ -4250,7 +4261,7 @@ mod tests {
         assert_eq!(
             graph_with_test_font(&rotated),
             "[0:v]scale=320:-1:flags=lanczos,fps=10[v0];\
-             color=c=black@0.0:s=232x204:d=2.00,format=rgba,\
+             color=c=black@0.0:s=232x204:d=62.00,format=rgba,\
              drawtext=fontfile='/fonts/Test Sans.ttf':expansion=none:text='旋转':fontcolor=0xFFFF00:fontsize=28:x=(w-text_w)/2:y=(h-text_h)/2:box=0,\
              rotate=45*PI/180:c=none:ow=rotw(45*PI/180):oh=roth(45*PI/180)[t_1];\
              [v0][t_1]overlay=68-w/2:64-h/2:eof_action=pass:enable='between(n,2,4)'[v_1];[v_1]null[vout]"
@@ -4266,11 +4277,11 @@ mod tests {
             format!(
                 "[0:v]scale=320:-1:flags=lanczos,fps=10[v0];\
                  [v0]{QUOTE_DRAWTEXT}:enable='between(n,0,9)'[v_1];\
-                 color=c=black@0.0:s=80x80:d=2.00,format=rgba,\
+                 color=c=black@0.0:s=80x80:d=62.00,format=rgba,\
                  drawtext=fontfile='/fonts/Test Sans.ttf':expansion=none:text='高':fontcolor=0xFF0000:fontsize=20:x=(w-text_w)/2:y=(h-text_h)/2:box=0,\
                  rotate=-17.5*PI/180:c=none:ow=rotw(-17.5*PI/180):oh=roth(-17.5*PI/180)[tc_2_0];\
                  [v_1][tc_2_0]overlay=41-w/2:66-h/2:eof_action=pass:enable='between(n,10,19)'[v_2_0];\
-                 color=c=black@0.0:s=80x80:d=2.00,format=rgba,\
+                 color=c=black@0.0:s=80x80:d=62.00,format=rgba,\
                  drawtext=fontfile='/fonts/Test Sans.ttf':expansion=none:text='能':fontcolor=0xFF0000:fontsize=20:x=(w-text_w)/2:y=(h-text_h)/2:box=0,\
                  rotate=17.5*PI/180:c=none:ow=rotw(17.5*PI/180):oh=roth(17.5*PI/180)[tc_2_2];\
                  [v_2_0][tc_2_2]overlay=91-w/2:66-h/2:eof_action=pass:enable='between(n,10,19)'[v_2_2];\
@@ -4421,7 +4432,7 @@ mod tests {
             ..frame_set(20)
         };
         let chain = "select='not(between(n,3,3))',settb=1/10,setpts='(N+gte(N,5)*1)*1',fps=10";
-        let pad = "color=c=black@0.0:s=232x204:d=2.00,format=rgba,\
+        let pad = "color=c=black@0.0:s=232x204:d=62.00,format=rgba,\
                    drawtext=fontfile='/fonts/Test Sans.ttf':expansion=none:text='旋转':fontcolor=0xFFFF00:fontsize=28:x=(w-text_w)/2:y=(h-text_h)/2:box=0,\
                    rotate=45*PI/180:c=none:ow=rotw(45*PI/180):oh=roth(45*PI/180)[t_1];\
                    [v0][t_1]overlay=68-w/2:64-h/2:eof_action=pass[v_1]";
