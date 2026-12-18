@@ -515,16 +515,11 @@ fn per_frame_edits_change_only_their_frames() {
     let override_9 = FrameOverride { frame: 9, adjustments: Some(local.clone()), effect: None };
     let mixed = export_frames(&with_edits(FrameEdits { overrides: vec![override_9], ..set.clone() }, &adjusted(&global)));
     let global_only = export_frames(&adjusted(&global));
-    assert!(mixed[..9] == global_only[..9], "frames before the override are untouched");
-    assert!(mixed[9] != global_only[9] && mixed[9] == export_frames(&adjusted(&local))[9], "frame 9 shows only the override's adjustments");
-    // vignette dithers with a generator that advances per processed pixel, so
-    // after the frame it skipped its noise is shifted by at most one level
-    // (two after the limited-to-full range expansion of the gray read-back).
-    for (k, (frame, reference)) in mixed.iter().zip(&global_only).enumerate().skip(10) {
-        let max = frame.iter().zip(reference).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
-        let differing = frame.iter().zip(reference).filter(|(a, b)| a != b).count();
-        assert!(max <= 2, "frame {k} keeps the global adjustments: {differing} pixels differ, by up to {max}");
-    }
+    // vignette dithers with a generator that advances per processed pixel: the
+    // global adjustments still run on every frame (the override is rendered on
+    // a side branch), so the frames after it keep exactly the same noise.
+    assert_only_changed(&mixed, &global_only, &[9], "override with global adjustments");
+    assert!(mixed[9] == export_frames(&adjusted(&local))[9], "frame 9 shows only the override's adjustments");
 
     // Text frame ranges: drawtext enable, the rotated pad's overlay, every arc character's overlay.
     for (label, layer) in [("drawtext", box_text()), ("rotated pad", rotated_text()), ("arc pads", arc_text())] {
@@ -546,6 +541,126 @@ fn per_frame_edits_change_only_their_frames() {
         ..reverse.clone()
     };
     assert_only_changed(&export_frames(&text), &reversed, &[17, 18], "reversed text range");
+}
+
+/// The export graph up to what the encoder receives, without the steps that
+/// mix frames: GIF stops before the palette (paletteuse takes bgra), WebP
+/// ends in the formats libwebp takes, MP4 keeps its `format=yuv420p`.
+fn pre_encoder_graph(plan: &RenderPlan) -> String {
+    let graph = build_filter_graph(plan);
+    if plan.is_webp() {
+        let body = graph.strip_suffix("[vout]").expect("WebP graph ends in [vout]");
+        format!("{body},format=pix_fmts=bgra|yuv420p|yuva420p[vout]")
+    } else if plan.is_mp4() {
+        graph
+    } else {
+        let tail = crate::gif_palette_tail(plan);
+        assert_eq!(graph.matches(&tail).count(), 1, "{graph}");
+        graph.replace(&tail, "format=bgra[vout]")
+    }
+}
+
+#[test]
+#[ignore = "runs the FFmpeg sidecar"]
+fn per_frame_colour_edits_leave_every_other_frame_bit_identical() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let clip = Clip::new("colour");
+    // Texture and colour, scaled down: format conversions that a flat gray
+    // clip hides show up here (an inline RGB-only or YUV-only filter used to
+    // change how FFmpeg converted every frame of the export).
+    let input = clip.path("texture.mkv");
+    ffmpeg(&["-f", "lavfi", "-i", "testsrc2=s=320x180:r=20:d=1,format=yuv420p", "-c:v", "ffv1", path_str(&input)]);
+    let sticker = clip.path("sticker.png");
+    ffmpeg(&["-f", "lavfi", "-i", "color=c=red@0.5:s=16x16,format=rgba", "-frames:v", "1", path_str(&sticker)]);
+    let yellow = |layer: TextOverlay| TextOverlay {
+        text: "MEME 中文".to_string(),
+        x: 10,
+        y: 20,
+        size: 20,
+        color: "#ffff00".to_string(),
+        use_box: None,
+        ..layer
+    };
+    let adjust = |adjustments: ImageAdjustments, frame: u32| FrameOverride {
+        frame,
+        adjustments: Some(adjustments),
+        effect: None,
+    };
+    let effect = |name: &str, frame: u32| FrameOverride {
+        frame,
+        effect: Some(name.to_string()),
+        ..Default::default()
+    };
+    let overrides = vec![
+        adjust(ImageAdjustments { brightness: Some(30), ..Default::default() }, 2),
+        effect("vintage", 3),
+        adjust(ImageAdjustments { contrast: Some(40), ..Default::default() }, 4),
+        effect("grayscale", 5),
+        adjust(ImageAdjustments { saturation: Some(-50), ..Default::default() }, 6),
+        adjust(ImageAdjustments { sharpen: Some(60), ..Default::default() }, 8),
+        effect("invert", 9),
+        adjust(ImageAdjustments { blur: Some(30), ..Default::default() }, 10),
+        effect("contrast", 11),
+        adjust(ImageAdjustments { hue: Some(90), ..Default::default() }, 12),
+        FrameOverride {
+            frame: 13,
+            adjustments: Some(ImageAdjustments { brightness: Some(-30), ..Default::default() }),
+            effect: Some("vintage".to_string()),
+        },
+        adjust(ImageAdjustments { vignette: Some(true), ..Default::default() }, 14),
+        // A neutral override only drops the global adjustments.
+        adjust(ImageAdjustments::default(), 16),
+    ];
+    let global = ImageAdjustments { brightness: Some(20), vignette: Some(true), ..Default::default() };
+    let mut cases = 0;
+    for format in ["gif", "mp4", "webp"] {
+        for preset in [None, Some("vintage"), Some("contrast")] {
+            for adjustments in [None, Some(global.clone())] {
+                for downstream in ["none", "text+sticker", "rotated text"] {
+                    let mut plan = RenderPlan {
+                        input_path: path_str(&input).to_string(),
+                        end_secs: 1.0,
+                        output_width: 160,
+                        fps: 20,
+                        source_width: Some(320),
+                        source_height: Some(180),
+                        image_adjustments: adjustments.clone(),
+                        ..clip.plan(format, preset)
+                    };
+                    match downstream {
+                        "text+sticker" => {
+                            plan.text_layers = Some(vec![yellow(TextOverlay::default())]);
+                            plan.image_overlay = Some(ImageOverlay {
+                                path: path_str(&sticker).to_string(),
+                                x: 100,
+                                y: 50,
+                                width: 32,
+                            });
+                        }
+                        "rotated text" => plan.text_layers = Some(vec![yellow(rotated_text())]),
+                        _ => {}
+                    }
+                    let context = format!("{format} preset {preset:?} global {:?} {downstream}", adjustments.is_some());
+                    let base = graph_frames(&plan, &pre_encoder_graph(&plan), "rgb24");
+                    assert_eq!(base.len(), 20, "{context}");
+                    let edited_plan = RenderPlan {
+                        frame_edits: Some(FrameEdits { overrides: overrides.clone(), ..frame_set(&plan, 20) }),
+                        ..plan.clone()
+                    };
+                    let edited = graph_frames(&edited_plan, &pre_encoder_graph(&edited_plan), "rgb24");
+                    let mut changed = vec![2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14];
+                    if adjustments.is_some() {
+                        changed.push(16);
+                    }
+                    assert_only_changed(&edited, &base, &changed, &context);
+                    cases += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 54);
 }
 
 // ---------------------------------------------------------------------------

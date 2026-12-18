@@ -1129,38 +1129,93 @@ fn base_chain(plan: &RenderPlan) -> String {
     chain
 }
 
-/// Adjustment and colour-effect filters between the base chain and the text
-/// (design §4.5): global adjustments (disabled on overridden frames), one
-/// filter set per override group, then per-frame effects. Without frame edits
-/// this is just the global adjustment chain.
-fn adjustment_and_effect_filters(plan: &RenderPlan, edits: Option<&NormalizedFrameEdits>) -> Vec<String> {
+/// Colour stage between the base chain and the text (design §4.5), appended
+/// to the base chain. Without per-frame adjustments or effects it is the
+/// global adjustment chain (`,eq=…,vignette=…`). Otherwise the edited frames
+/// are rendered on a side branch and swapped in:
+///
+/// `,split[pf_main][pf_side];[pf_main]<global>[pf_global];`
+/// `[pf_side]scale,<global on effect-only frames>,<override groups>,<effects>,scale[pf_edit];`
+/// `[pf_global][pf_edit]interleave,select='eq(mod(n,2),<edited(floor(n/2))>)',settb=1/F,setpts=N*M,fps=F/M`
+///
+/// The main path is exactly the chain without frame edits, and split,
+/// interleave and select take any pixel format, while the two `scale`s let the
+/// side filters use their own formats (colorchannelmixer only takes RGB; eq,
+/// hue and unsharp only YUV). So no per-frame filter changes how FFmpeg
+/// converts the other frames (inline, one RGB-only filter turned a whole MP4
+/// into yuv420p→rgb24→yuv420p). interleave emits each main frame right before
+/// its side copy (same timestamp, lower input first) and `select` keeps the
+/// side copy of edited frames and the main frame otherwise. interleave
+/// re-times in microseconds, drops the frame rate and ends the stream at the
+/// last frame's timestamp (so `fps` alone would drop that frame), so `settb`
+/// and `setpts=N*M` rebuild the timestamps and the end (M = 2 for slow05x,
+/// whose frames sit 2/F apart), then `fps=F/M` declares the rate again.
+fn colour_stage(plan: &RenderPlan, edits: Option<&NormalizedFrameEdits>) -> String {
     let global = plan
         .image_adjustments
         .as_ref()
         .map(image_adjustment_parts)
         .unwrap_or_default();
+    let inline = |parts: &[String]| parts.iter().map(|part| format!(",{part}")).collect::<String>();
     let Some(edits) = edits else {
-        return global;
+        return inline(&global);
     };
-    let mut filters = Vec::new();
-    if edits.override_runs.is_empty() {
-        filters.extend(global);
-    } else {
-        let not_overridden = frame_edits::not_enable_expr(&edits.override_runs);
-        filters.extend(global.iter().map(|part| frame_edits::with_enable(part, &not_overridden)));
-        for group in &edits.adjustment_groups {
-            let in_group = frame_edits::enable_expr(&group.runs);
-            filters.extend(
-                image_adjustment_parts(&group.adjustments)
-                    .iter()
-                    .map(|part| frame_edits::with_enable(part, &in_group)),
-            );
+
+    let mut side: Vec<String> = Vec::new();
+    let mut edited: Vec<&[(u32, u32)]> = Vec::new();
+    let effect_runs = frame_edits::union_runs(edits.effect_groups.iter().map(|group| group.runs.as_slice()));
+    if !global.is_empty() {
+        // Overridden frames replace the global adjustments; frames with only an
+        // effect keep them under the effect.
+        edited.push(&edits.override_runs);
+        let effect_only = frame_edits::subtract_runs(&effect_runs, &edits.override_runs);
+        if !effect_only.is_empty() {
+            let enable = frame_edits::enable_expr(&effect_only);
+            side.extend(global.iter().map(|part| frame_edits::with_enable(part, &enable)));
         }
     }
-    for group in &edits.effect_groups {
-        filters.push(frame_edits::with_enable(group.filter, &frame_edits::enable_expr(&group.runs)));
+    for group in &edits.adjustment_groups {
+        let parts = image_adjustment_parts(&group.adjustments);
+        if parts.is_empty() {
+            continue;
+        }
+        let enable = frame_edits::enable_expr(&group.runs);
+        side.extend(parts.iter().map(|part| frame_edits::with_enable(part, &enable)));
+        edited.push(&group.runs);
     }
-    filters
+    for group in &edits.effect_groups {
+        side.push(frame_edits::with_enable(group.filter, &frame_edits::enable_expr(&group.runs)));
+    }
+    edited.push(&effect_runs);
+    let edited = frame_edits::union_runs(edited);
+    if edited.is_empty() {
+        return inline(&global);
+    }
+
+    let mut stage = String::from(",split[pf_main][pf_side];");
+    let main = if global.is_empty() {
+        "[pf_main]"
+    } else {
+        stage.push_str(&format!("[pf_main]{}[pf_global];", global.join(",")));
+        "[pf_global]"
+    };
+    let edit = if side.is_empty() {
+        // Only neutral overrides: the edited frames just skip the global adjustments.
+        "[pf_side]"
+    } else {
+        stage.push_str(&format!("[pf_side]scale,{},scale[pf_edit];", side.join(",")));
+        "[pf_edit]"
+    };
+    let fps = plan.fps;
+    let retime = match frame_edits::timing_multiplier(plan.video_filter.as_deref()) {
+        1 => format!("settb=1/{fps},setpts=N,fps={fps}"),
+        m => format!("settb=1/{fps},setpts=N*{m},fps={fps}/{m}"),
+    };
+    stage.push_str(&format!(
+        "{main}{edit}interleave,select='eq(mod(n,2),{})',{retime}",
+        frame_edits::runs_indicator("floor(n/2)", &edited)
+    ));
+    stage
 }
 
 /// Filters that run after every overlay: the skip/hold timing chain (it ends
@@ -1390,10 +1445,7 @@ fn build_filter_graph_for(plan: &RenderPlan, fontfile: Option<&str>, target: Gra
     };
 
     let mut source = base_chain(plan);
-    for filter in adjustment_and_effect_filters(plan, edits.as_ref()) {
-        source.push(',');
-        source.push_str(&filter);
-    }
+    source.push_str(&colour_stage(plan, edits.as_ref()));
 
     if !has_advanced {
         for text in &active_layers {
@@ -4057,13 +4109,49 @@ mod tests {
             frame_edits: Some(edits),
             ..small_plan("output.gif")
         };
+        // The main path keeps the global adjustments on every frame; overridden
+        // frames come from the side branch, which applies only their group.
         assert_eq!(
             graph_with_test_font(&plan),
             format!(
-                "[0:v]scale=320:-1:flags=lanczos,fps=10,\
-                 eq=brightness=0.200:enable='not(between(n,2,3)+between(n,9,9))',\
-                 vignette=PI/4:enable='not(between(n,2,3)+between(n,9,9))',\
-                 eq=contrast=1.20:enable='between(n,2,3)'[base];[base]{GIF_TAIL}"
+                "[0:v]scale=320:-1:flags=lanczos,fps=10,split[pf_main][pf_side];\
+                 [pf_main]eq=brightness=0.200,vignette=PI/4[pf_global];\
+                 [pf_side]scale,eq=contrast=1.20:enable='between(n,2,3)',scale[pf_edit];\
+                 [pf_global][pf_edit]interleave,\
+                 select='eq(mod(n,2),between(floor(n/2),2,3)+between(floor(n/2),9,9))',\
+                 settb=1/10,setpts=N,fps=10[base];[base]{GIF_TAIL}"
+            )
+        );
+
+        // Without global adjustments a neutral override changes nothing.
+        let neutral_only = RenderPlan {
+            image_adjustments: None,
+            frame_edits: Some(FrameEdits {
+                overrides: vec![FrameOverride {
+                    frame: 9,
+                    adjustments: Some(ImageAdjustments::default()),
+                    effect: None,
+                }],
+                ..frame_set(20)
+            }),
+            ..plan.clone()
+        };
+        assert_eq!(
+            graph_with_test_font(&neutral_only),
+            format!("[0:v]scale=320:-1:flags=lanczos,fps=10[base];[base]{GIF_TAIL}")
+        );
+        // With them, it swaps in the frame without global adjustments.
+        let neutral = RenderPlan {
+            image_adjustments: plan.image_adjustments.clone(),
+            ..neutral_only
+        };
+        assert_eq!(
+            graph_with_test_font(&neutral),
+            format!(
+                "[0:v]scale=320:-1:flags=lanczos,fps=10,split[pf_main][pf_side];\
+                 [pf_main]eq=brightness=0.200,vignette=PI/4[pf_global];\
+                 [pf_global][pf_side]interleave,select='eq(mod(n,2),between(floor(n/2),9,9))',\
+                 settb=1/10,setpts=N,fps=10[base];[base]{GIF_TAIL}"
             )
         );
     }
@@ -4086,11 +4174,45 @@ mod tests {
             }),
             ..small_plan("output.mp4")
         };
-        // Effects alone do not disable the global adjustments.
+        // Frames with only an effect keep the global adjustments under it.
         assert_eq!(
             graph_with_test_font(&plan),
-            "[0:v]scale=320:-2:flags=lanczos,fps=10,eq=brightness=0.200,\
-             hue=s=0:enable='between(n,6,7)',negate=enable='between(n,5,5)',format=yuv420p[vout]"
+            "[0:v]scale=320:-2:flags=lanczos,fps=10,split[pf_main][pf_side];\
+             [pf_main]eq=brightness=0.200[pf_global];\
+             [pf_side]scale,eq=brightness=0.200:enable='between(n,5,7)',\
+             hue=s=0:enable='between(n,6,7)',negate=enable='between(n,5,5)',scale[pf_edit];\
+             [pf_global][pf_edit]interleave,select='eq(mod(n,2),between(floor(n/2),5,7))',\
+             settb=1/10,setpts=N,fps=10,format=yuv420p[vout]"
+        );
+
+        // An override replaces the global adjustments, the effect stacks on top;
+        // slow05x restores its 2/F frame rate after interleave.
+        let mixed = RenderPlan {
+            video_filter: Some("slow05x".to_string()),
+            frame_edits: Some(FrameEdits {
+                overrides: vec![
+                    FrameOverride {
+                        frame: 5,
+                        adjustments: Some(ImageAdjustments { blur: Some(10), ..Default::default() }),
+                        effect: Some("vintage".to_string()),
+                    },
+                    effect(8, "contrast"),
+                ],
+                ..frame_set(20)
+            }),
+            ..plan.clone()
+        };
+        assert_eq!(
+            graph_with_test_font(&mixed),
+            "[0:v]scale=320:-2:flags=lanczos,fps=10,setpts=2.0*PTS,split[pf_main][pf_side];\
+             [pf_main]eq=brightness=0.200[pf_global];\
+             [pf_side]scale,eq=brightness=0.200:enable='between(n,8,8)',\
+             gblur=sigma=0.80:enable='between(n,5,5)',\
+             colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131:enable='between(n,5,5)',\
+             eq=contrast=1.6:saturation=1.4:enable='between(n,8,8)',scale[pf_edit];\
+             [pf_global][pf_edit]interleave,\
+             select='eq(mod(n,2),between(floor(n/2),5,5)+between(floor(n/2),8,8))',\
+             settb=1/10,setpts=N*2,fps=10/2,fps=10/2,format=yuv420p[vout]"
         );
     }
 

@@ -209,6 +209,26 @@ pub(crate) fn not_enable_expr(runs: &[(u32, u32)]) -> String {
     format!("'not({})'", runs_indicator("n", runs))
 }
 
+/// Frames of `runs` that are not in `remove` (both from `merge_runs`).
+pub(crate) fn subtract_runs(runs: &[(u32, u32)], remove: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let kept: Vec<u32> = runs
+        .iter()
+        .flat_map(|&(start, end)| start..=end)
+        .filter(|frame| !remove.iter().any(|&(a, b)| (a..=b).contains(frame)))
+        .collect();
+    merge_runs(&kept)
+}
+
+/// Frames in any of the run lists, as merged runs.
+pub(crate) fn union_runs<'a>(lists: impl IntoIterator<Item = &'a [(u32, u32)]>) -> Vec<(u32, u32)> {
+    let frames: Vec<u32> = lists
+        .into_iter()
+        .flatten()
+        .flat_map(|&(start, end)| start..=end)
+        .collect();
+    merge_runs(&frames)
+}
+
 /// Appends a timeline `enable` option to one filter:
 /// `negate` → `negate=enable=…`, `eq=brightness=0.1` → `eq=brightness=0.1:enable=…`.
 pub(crate) fn with_enable(filter: &str, expr: &str) -> String {
