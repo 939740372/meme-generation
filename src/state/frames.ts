@@ -419,6 +419,15 @@ export const needsFrameSetForExport = computed(() => hasApplicableFrameEdits.val
 /** 逐帧模式锁定截取范围、帧率、裁切、输出宽度/尺寸预设与视频预设（design §2.1）。 */
 export const isFrameModeLocked = computed(() => frameMode.value === "frames");
 
+/** 锁定控件的统一 tooltip 文案（画布 / 导出 / 时间轴 / 舞台工具栏共用）。 */
+export const FRAME_LOCK_HINT = "逐帧模式中锁定，返回剪辑模式修改";
+
+/** 有可浏览的帧集：已抽帧且不在抽帧中 / 失败状态（胶片条与播控共用）。 */
+export const hasBrowsableFrames = computed(() => {
+  const status = frameExtraction.value.status;
+  return Boolean(frameSet.value) && frameCount.value > 0 && status !== "extracting" && status !== "failed";
+});
+
 export interface FrameModeAvailability {
   available: boolean;
   /** 不可用时的 tooltip 文案 */
