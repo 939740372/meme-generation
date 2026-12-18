@@ -277,7 +277,7 @@ onBeforeUnmount(() => {
         </span>
       </p>
       <template #actions>
-        <UiButton variant="primary" size="lg" :icon="Upload" :disabled="isBusy || !isDesktop" @click="chooseVideo">
+        <UiButton variant="primary" size="lg" :icon="Upload" :disabled="isBusy" @click="chooseVideo">
           导入视频
         </UiButton>
         <small class="preview-empty__formats">MP4 · MOV · WEBM · MKV 等</small>

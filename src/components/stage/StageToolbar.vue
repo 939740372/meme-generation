@@ -93,7 +93,7 @@ import {
   align-items: center;
   justify-content: space-between;
   gap: var(--space-3);
-  height: 36px;
+  height: var(--stage-toolbar-h);
   min-width: 0;
   background: transparent;
 }

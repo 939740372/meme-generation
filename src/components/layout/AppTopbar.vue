@@ -128,6 +128,7 @@ function onExportMenuSelect(key: string): void {
           variant="primary"
           :icon="Download"
           :items="exportMenuItems"
+          :disabled="!media"
           :main-disabled="!canRender || !isDesktop"
           menu-label="更多导出选项"
           @click="startRender"

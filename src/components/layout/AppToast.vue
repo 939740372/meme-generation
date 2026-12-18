@@ -37,7 +37,7 @@ const toastIcon = computed(() => {
 /* 全宽定位层负责水平居中，提示条自身的 transform 只用于进出场动画 */
 .app-toast-region {
   position: fixed;
-  top: calc(var(--topbar-h) + var(--space-3));
+  top: calc(var(--topbar-h) + var(--space-3) + var(--stage-toolbar-h) + var(--space-2) + var(--space-3));
   right: 0;
   left: 0;
   z-index: var(--z-toast);
