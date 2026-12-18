@@ -70,11 +70,11 @@
 | `state/frames.ts` | 新增 | 见下方列表 |
 | `state/textLayers.ts` | 修改 | `frameSpan`；图层上限 16；`addTextLayerForFrames(range)`；`isLayerVisibleAt(layer, ms)`；`setLayerFrameSpan` |
 | `state/workspace.ts` | 修改 | `buildRenderPlan`：`frameEdits` + 图层 `frameRange`，剔除范围外图层；`resetWorkspace` 清理逐帧状态 |
-| `state/media.ts` / `state/playback.ts` | 修改 | 换视频时释放帧集；`playheadMs` 跟踪 |
+| `state/playback.ts` | 修改 | `playheadMs` 跟踪；`pausePreview()`（进入逐帧模式时停止视频）。换视频时释放帧集在 `workspace.chooseVideo` |
 | `state/drafts.ts` | 修改 | 草稿保存/恢复 `frameEditsBySource` 与图层 `frameSpan`（自动保存 watch 增加来源） |
 | `state/history.ts` / `state/queue.ts` | 修改 | 载入计划时恢复逐帧编辑；历史记录保存实际渲染的计划 |
 | `state/templates.ts` | 修改 | 存为模板时排除带 `frameSpan` 的图层 |
-| `state/render.ts` | 修改 | 导出/加入队列前调用 `ensureFreshFrameSet()`；全部跳过时阻止；MP4 原声 + 时序修改时确认提示 |
+| `state/render.ts` | 修改 | 导出前调用 `workspace.prepareFrameExport()`（必要时 `ensureFreshFrameSet()` 校准；全部跳过 / 超过 3600 帧时阻止；MP4 原声 + 时序修改时确认提示）；`FRAME_EDITS_STALE` 时重新校准并重试一次；校准中“取消”取消抽帧；历史记录实际渲染的计划。加入队列（`state/queue.ts`）同样调用 `prepareFrameExport()` |
 | `components/frames/FrameStage.vue` | 新增 | 当前帧图像 + 叠加层（文字/贴纸，复用舞台拖拽坐标换算）+ CSS 近似画质/特效 + 精确渲染图层 + 抽帧进度/失败占位 |
 | `components/frames/FrameTimeline.vue` | 新增 | 逐帧模式底部卡片：第一行 `FrameTransport`，第二行 `FilmStrip`（design §2.1） |
 | `components/frames/FilmStrip.vue` | 新增 | 缩略图条（按显示顺序）、标记、点击/Shift 选择、自动滚动 |
@@ -90,7 +90,7 @@
 | `state/keyboard.ts` | 修改 | 逐帧模式快捷键路由（← → Shift+← → Home End 空格 Esc，输入框聚焦时不拦截，沿用焦点来源规则） |
 | `App.vue` | 修改 | 逐帧模式下舞台区域切换为 `FrameStage + FilmStrip + FrameTransport`；键盘快捷键路由 |
 | `tests/frameMath.test.ts` | 新增 | `node --test` 单元测试（Node 22 原生类型剥离，无新依赖） |
-| `package.json` | 修改 | 新增脚本 `"test:unit": "node --test tests/"`（不新增依赖） |
+| `package.json` | 修改 | 新增脚本 `"test:unit": "node --test \"tests/**/*.test.ts\""`（不新增依赖；Node 22 的 `node --test tests/` 把目录当作模块入口，报 `MODULE_NOT_FOUND`） |
 
 `lib/frameMath.ts` 提供的纯函数：
 - `sampleFps`、`frameDurationMs`；
@@ -103,6 +103,9 @@
 `state/frames.ts` 提供：
 - 状态：模式、帧集、抽帧任务、选区、`frameEditsBySource`、播放、精确渲染；
 - 方法：`enterFrameMode`、`exitFrameMode`、`ensureFreshFrameSet`、`buildFrameEditsForPlan`、`restoreFrameEditsFromPlan`、`clearFrameEdits`、`releaseCurrentFrameSet`。
+- 完整清单与语义见 `src/state/frames.ts` 各导出的注释（组件只通过 `@/state` 调用）。
+
+状态模块分层（在 modern-desktop-ui design §10 的基础上）：`frames` 位于第 5 层（依赖 ui、session、media、timeline、crop、exportSettings、textLayers、effects、playback）；`keyboard`、`drafts` 升为第 6 层，`workspace` 第 7 层，`history` 第 8 层，`queue` 第 9 层，`render` 第 10 层。精确渲染需要完整导出计划，而 `buildRenderPlan` 在更高层：`workspace.ts` 在模块加载时调用 `registerFramePlanBuilder(buildRenderPlan)`。导出前检查 `prepareFrameExport()` 放在 `workspace.ts`，供 `queue` 与 `render` 共用。
 
 ### 1.3 文档
 
@@ -231,6 +234,18 @@
 - 功能验收：（待填写）
 - 未覆盖平台：（待填写）
 
+### 前端数据层自测（数据层阶段）
+
+- 日期：2026-12-18
+- 范围：`src/lib/desktop.ts`、`src/lib/frameMath.ts`、`tests/frameMath.test.ts`、`src/state/*`（不含新组件）。
+- 平台：macOS 27.3，arm64（Apple Silicon）；Node 22.22（原生类型剥离）；pnpm；`node_modules` 已安装，未重跑 `pnpm install`。
+- 结果：
+  - `pnpm typecheck`（vue-tsc）：通过；
+  - `pnpm build`：通过（vite 6.4.3）；
+  - `pnpm test:unit`：51 项 / 8 组全部通过（时间↔帧号往返、跨度换算与边界容差、显示顺序与文案、播放序列（变速/倒放/定格/跳过）、编辑解析与冲突、计划往返、CSS 与旧实现逐字一致、坐标换算）；
+  - `git diff --check`：无输出。
+- 未覆盖：界面组件、`pnpm tauri:dev` 冒烟与真实抽帧/导出（界面阶段完成后执行）。
+
 ### Rust 自测（后端阶段）
 
 - 日期：2026-12-18
@@ -318,3 +333,16 @@
   - 退出钩子禁止新任务、标记待启动的抽帧、删除仍在登记中的导出的输出；
   - 导出先确定结果（失败时删除输出）再注销任务，注销后才报告完成；输出校验期间到达的取消也会生效（`render_cancelled`，删除输出）。
 - sidecar 集成测试在找不到 FFmpeg 或字体时失败，除非设置 `MEME_SKIP_FFMPEG_TESTS=1`。
+
+前端数据层阶段：
+- `test:unit` 改为 `node --test "tests/**/*.test.ts"`（见 §1.2）。
+- `spanToRange` 容差由 `1e-6` 改为 `0.0005·sampleFps + 1e-6`（已同步 design §4.2）。
+- 冲突规则、跳过+定格同帧、超出范围修改的处理已写入 design §4.3。
+- 需要帧集的条件：只有作用于当前片段的逐帧修改或逐帧文字才触发导出前校准（前后各留 1.5 帧余量按预计值判断）；全部超出范围时导出不含 `frameEdits`、不受 600 帧上限影响。没有帧号有效的帧集时，逐帧文字图层不进入 RenderPlan。
+- 帧集有两级新鲜度：完整基准键（输入、起止、帧率、速度类型、裁切、输出宽度、颜色预设）决定逐帧模式能否直接复用；帧号键（输入、起止、帧率、速度类型，与 Rust 签名一致）决定导出能否直接换算帧号。裁切/宽度/颜色预设变化后导出不必重新抽帧。
+- 抽帧取消：逐帧模式中没有可用帧集时回到剪辑模式；退出逐帧模式会取消仅为逐帧模式进行的抽帧（导出等待中的抽帧不取消）。
+- 更换视频：选择不同文件时清空逐帧修改、释放帧集，并把逐帧文字转为全部帧图层（清除 `frameSpan`）；重新选择同一文件只释放帧集（文件可能已修改），保留修改。
+- 历史/队列“载入参数”：只有计划的源视频成为当前视频时才恢复逐帧修改与显示范围；源视频无法读取时保留当前视频的逐帧修改。
+- 存为模板：当前图层带显示范围时切换到第一个普通图层并提示；没有普通图层时不打开弹窗。
+- 精确渲染要求帧集对当前全部基准参数新鲜；`FRAME_EDITS_STALE` 时作废帧集并在逐帧模式中重新抽帧。
+- 历史记录：单个导出与队列项都保存实际提交的计划（`outputPath` 改为实际输出文件）；原实现在队列完成时保存的是当时工作区的计划。

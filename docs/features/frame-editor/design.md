@@ -203,7 +203,7 @@ export interface FramesProgress { taskId: string; progress: number; message: str
 ~~~
 
 契约：
-- `frameRange` 依赖帧集：只有 RenderPlan 带 `frameEdits` 时才生效。任一启用的文字图层带 `frameRange` 而计划没有 `frameEdits` 时，`render_gif` 与 `render_frame_preview` 返回 `INVALID_FRAME_EDITS`。前端只在逐帧模式（已有帧集）下发送 `frameRange`。
+- `frameRange` 依赖帧集：只有 RenderPlan 带 `frameEdits` 时才生效。任一启用的文字图层带 `frameRange` 而计划没有 `frameEdits` 时，`render_gif` 与 `render_frame_preview` 返回 `INVALID_FRAME_EDITS`。前端只在有帧号有效的帧集时发送 `frameRange`（逐帧模式中，或导出/加入队列前自动校准之后）；没有帧集时逐帧文字图层不进入 RenderPlan，绝不当作全部帧导出。
 - `frameRange` 被裁剪到 `[0, N−1]`；覆盖全部帧的范围等同于没有范围（不生成 `enable`）。
 - `frameEdits.frameCount` 必须是抽帧返回的 `frameCount`：签名包含帧数，帧数不同即 `FRAME_EDITS_STALE`。
 
@@ -217,8 +217,9 @@ export interface FramesProgress { taskId: string; progress: number; message: str
   - 真实帧数可能比预计多 1 帧（最后一个源帧会延续到 `endSecs` 之后，如 0.5–1.54 s @ 10fps、20fps 源：预计 10，实际 11）。抽帧前用预计帧数判断，抽帧后再按真实帧数判断 600 帧上限。
   - 无帧集时，单帧精确渲染的帧号上限为 `⌈(endSecs − startSecs + 1/源帧率) × sampleFps⌉ + 1`（源帧率未知时为预计帧数 + 2）；帧号超过真实末帧时 FFmpeg 选不到帧，返回 `FRAME_OUT_OF_RANGE`。
 - 文字 `frameSpan → frameRange`：
-  - `start = ceil((startMs/1000 − startSecs)·sampleFps − 1e-6)`；
-  - `end = floor((endMs/1000 − startSecs)·sampleFps + 1e-6)`；
+  - `start = ceil((startMs/1000 − startSecs)·sampleFps − tol)`；
+  - `end = floor((endMs/1000 − startSecs)·sampleFps + tol)`；
+  - `tol = 0.0005·sampleFps + 1e-6`：锚点是取整后的毫秒，最多偏 0.5 ms（即 `0.0005·sampleFps` 帧）；只用 `1e-6` 会丢掉边界帧（30fps 第 2 帧锚定在 67 ms → 2.01 → `ceil` 得 3）；
   - 结果与 `[0, N−1]` 求交，交集为空的图层不进入 RenderPlan。
 - 显示顺序：
   - `displayIndex(k) = reverse ? N−1−k : k`；
@@ -241,13 +242,19 @@ export interface FramesProgress { taskId: string; progress: number; message: str
 | `frameEditsBySource` | `{ overrides: Record<ms, {adjustments?, effect?}>, skipped: Record<ms, true>, holds: Record<ms, number> }` | 逐帧编辑（源时间键，持久化） |
 | `isFramePlaying` / `frameLoop` | boolean | 播放 |
 | `exactPreview` | `{ frame, dataUrl, loading, error } \| null` | 精确渲染结果 |
-| `playheadMs` | number | 剪辑模式播放头（`timeupdate`/seek 更新），用于在剪辑画布上只显示落在范围内的逐帧文字 |
+| `playheadMs` | number | 剪辑模式播放头（`timeupdate`/seek 更新），用于在剪辑画布上只显示落在范围内的逐帧文字；位于 `state/playback.ts`（播放头属于视频预览） |
 
 派生：
 - `effectiveAdjustments(k)`：有覆盖则用覆盖，否则用全局。
 - `frameBadges(k)`：文字 / 画质 / 特效 / 跳过 / 定格。
 - `playbackSequence`：输出顺序。排除跳过、按定格重复，倒放时整体反序；帧时长为 `frameDurationMs`。
 - `hasFrameEdits`、`keptFrameCount`、`outputFrameCount`、`outOfRangeEditCount`（源时间超出当前截取范围的编辑数）。
+
+源时间 → 帧号的冲突与生效规则（`frameMath.resolveFrameEdits`）：
+- 同一类别的多个锚点换算到同一帧时，离该帧规范源时间 `sourceMs(k)` 最近的锚点生效，距离相同取较早的毫秒，与写入顺序无关；其余锚点保留但不生效。
+- 写入某帧时先删除该类别中换算到该帧的全部锚点，再写到 `sourceMs(k)`，避免删除后旧锚点“浮现”。
+- 跳过与定格落在同一帧：定格保留但不生效、不发送，取消跳过后恢复。
+- 超出当前截取范围的修改暂停生效：不发送，不触发导出前校准，也不受 600 帧上限限制。
 
 持久化：
 - 草稿保存 `frameEditsBySource` 与图层 `frameSpan`（深拷贝）。

@@ -61,13 +61,13 @@
 
 ## 6. 前端基础
 
-- [ ] `desktop.ts`：类型与 `extractFrames` / `releaseFrames` / `renderFramePreview` / `onFramesProgress`
-- [ ] `lib/frameMath.ts`（只用 `import type`）+ `tests/frameMath.test.ts` + `test:unit` 脚本
-- [ ] `state/frames.ts`：模式、帧集、抽帧任务（进度/取消/失败）、选区、编辑（源时间键）、播放、精确渲染（防抖、丢弃过期响应）、`ensureFreshFrameSet`
-- [ ] 接入 `textLayers`：`frameSpan`、上限 16、`addTextLayerForFrames`、播放头可见性
-- [ ] 接入 `workspace.buildRenderPlan`：`frameEdits`、`frameRange`、剔除范围外图层；`resetWorkspace` 清理
-- [ ] 接入草稿、历史（保存实际渲染计划）、队列、模板（排除逐帧文字）、换视频释放帧集
-- [ ] 接入导出：导出前校准、全部跳过阻止、MP4 原声提示
+- [x] `desktop.ts`：类型与 `extractFrames` / `releaseFrames` / `renderFramePreview` / `onFramesProgress`
+- [x] `lib/frameMath.ts`（只用 `import type`）+ `tests/frameMath.test.ts` + `test:unit` 脚本
+- [x] `state/frames.ts`：模式、帧集、抽帧任务（进度/取消/失败）、选区、编辑（源时间键）、播放、精确渲染（防抖、丢弃过期响应）、`ensureFreshFrameSet`
+- [x] 接入 `textLayers`：`frameSpan`、上限 16、`addTextLayerForFrames`、播放头可见性
+- [x] 接入 `workspace.buildRenderPlan`：`frameEdits`、`frameRange`、剔除范围外图层；`resetWorkspace` 清理
+- [x] 接入草稿、历史（保存实际渲染计划）、队列、模板（排除逐帧文字）、换视频释放帧集
+- [x] 接入导出：导出前校准、全部跳过阻止、MP4 原声提示
 
 ## 7. 前端界面
 
@@ -77,7 +77,7 @@
 - [ ] `FrameTransport`：导航、播放、循环、帧计数、输出帧数/时长
 - [ ] `FrameInspector`：跳过、定格、特效、画质覆盖、该帧文字、精确渲染、清除所选/全部（二次确认）
 - [ ] `TextInspector` 显示范围；`InspectorPanel` “帧”Tab；锁定剪辑参数并提示
-- [ ] 键盘：← → Shift+← → Home End 空格 Esc（输入框聚焦时不拦截）
+- [x] 键盘：← → Shift+← → Home End 空格 Esc（输入框聚焦时不拦截）——路由在 `state/keyboard.ts`；胶片条随当前帧自动滚动由 `FilmStrip` 负责
 
 ## 8. 测试和验证
 
