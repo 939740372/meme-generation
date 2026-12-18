@@ -4,7 +4,7 @@ import { pickPng, readFileAsDataUrl, type BuiltinSticker } from "@/lib/desktop";
 import { readableError } from "@/lib/format";
 import { getMediaScaleFactor, media } from "./media";
 import { errorMessage, isDesktop, restoreGuard } from "./session";
-import { activeInspectorTab, isDrawerOpen, showToast } from "./ui";
+import { activeInspectorTab, showToast } from "./ui";
 
 export const builtinStickers = ref<BuiltinSticker[]>([]);
 export const selectedStickerCategory = ref<"all" | "classic" | "emotion" | "bubble">("all");
@@ -50,7 +50,7 @@ export function applySticker(sticker: BuiltinSticker): void {
     imageY.value = 50;
   }
   activeInspectorTab.value = "media";
-  isDrawerOpen.value = false;
+  // design §12：素材面板改为非模态，应用贴纸后保持打开，便于连续尝试（原实现此处关闭抽屉）
   showToast(`已添加贴纸「${sticker.name}」到画面`);
 }
 

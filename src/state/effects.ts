@@ -88,7 +88,7 @@ export function applyAdjustmentPreset(preset: AdjustmentPreset): void {
   imageAdjustments.blur = preset.values.blur;
   imageAdjustments.hue = preset.values.hue;
   imageAdjustments.vignette = preset.values.vignette;
-  showToast(`已应用全帧画质预设：${preset.icon} ${preset.label}`);
+  showToast(`已应用全帧画质预设：${preset.label}`);
 }
 
 export const sharpenKernelMatrix = computed(() => {

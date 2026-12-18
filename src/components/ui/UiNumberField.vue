@@ -105,8 +105,9 @@ function emitValue(next: number): void {
   emit("change", next);
 }
 
-/** 提交草稿：非法文本回退到当前值。 */
+/** 提交草稿：非法文本回退到当前值；草稿未被编辑（与当前值的显示文本一致）时不提交，避免仅聚焦/失焦就把值重新对齐到步长。 */
 function commit(): void {
+  if (draft.value === format(props.modelValue)) return;
   const parsed = parse(draft.value);
   if (parsed === null) {
     draft.value = format(props.modelValue);

@@ -56,7 +56,7 @@ export function loadQueueFromStorage(): void {
 
 export function addToQueue(): void {
   if (!canRender.value) {
-    showToast("请先选择视频并配置有效导出参数");
+    showToast("请先选择视频并配置有效导出参数", "error");
     return;
   }
   const plan = buildRenderPlan();
@@ -70,15 +70,15 @@ export function addToQueue(): void {
 
 export async function startBatchQueue(): Promise<void> {
   if (!isDesktop.value) {
-    showToast("请在桌面模式下使用批量导出");
+    showToast("请在桌面模式下使用批量导出", "info");
     return;
   }
   if (status.value === "rendering") {
-    showToast("当前已有单个任务正在转码，请稍候");
+    showToast("当前已有单个任务正在转码，请稍候", "info");
     return;
   }
   if (!hasPendingQueueItems.value) {
-    showToast("队列中没有待处理任务");
+    showToast("队列中没有待处理任务", "info");
     return;
   }
   isQueueRunning.value = true;
@@ -111,7 +111,7 @@ export async function runQueueScheduler(): Promise<void> {
     isQueueRunning.value = false;
     activeQueueItemId.value = null;
     queueTaskId.value = null;
-    showToast("🎉 批量导出任务已全部完成！");
+    showToast("批量导出任务已全部完成！");
     return;
   }
 

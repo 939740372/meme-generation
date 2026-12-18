@@ -32,8 +32,9 @@ import { activeInspectorTab, isDrawerOpen, isSaveTemplateModalOpen, showToast } 
 
 export const customTemplates = ref<MemeTemplate[]>([]);
 export const newTemplateName = ref("");
-// 模板 ref：存为模板弹窗中的名称输入框（App.vue 模板中 ref="templateNameInputRef"）
-export const templateNameInputRef = ref<HTMLInputElement | null>(null);
+// 模板 ref：存为模板弹窗中的名称输入框（SaveTemplateDialog 中 ref="templateNameInputRef"，
+// 绑定的是 UiTextField 组件实例，其暴露的 focus() 聚焦内部 <input>；原生 <input> 同样满足该类型）
+export const templateNameInputRef = ref<{ focus(): void } | null>(null);
 
 export const allTemplatesList = computed(() => [
   ...BUILTIN_TEMPLATES,

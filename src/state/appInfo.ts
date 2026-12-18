@@ -30,7 +30,7 @@ export async function handleCheckUpdate(silent = false): Promise<void> {
       if (!silent) {
         isUpdateModalOpen.value = true;
       } else {
-        showToast(`🎉 发现新版本 v${info.latestVersion}，点击右上角版本号可一键更新`);
+        showToast(`发现新版本 v${info.latestVersion}，点击右上角版本号可一键更新`, "info");
       }
     } else if (!silent) {
       isUpdateModalOpen.value = true;
@@ -39,7 +39,7 @@ export async function handleCheckUpdate(silent = false): Promise<void> {
   } catch {
     if (!silent) {
       isUpdateModalOpen.value = true;
-      showToast("无法连接 GitHub 检查更新，可直接前往 Releases 页面查看");
+      showToast("无法连接 GitHub 检查更新，可直接前往 Releases 页面查看", "error");
     }
   } finally {
     isCheckingUpdate.value = false;

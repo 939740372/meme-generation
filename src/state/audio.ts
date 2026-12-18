@@ -97,7 +97,7 @@ export async function togglePlayActiveBgm(): Promise<void> {
     }
   }
   if (!src) {
-    showToast("无法读取音频试听");
+    showToast("无法读取音频试听", "error");
     return;
   }
   sfxAudioPlayer = new Audio(src);
@@ -114,7 +114,7 @@ export async function togglePlayActiveBgm(): Promise<void> {
 export function applySfx(sfx: BuiltinSfx): void {
   if (exportFormat.value !== "mp4") {
     setExportFormat("mp4");
-    showToast("已自动切换为 MP4 短视频格式以承载音效");
+    showToast("已自动切换为 MP4 短视频格式以承载音效", "info");
   }
   bgmPath.value = sfx.path;
   bgmName.value = sfx.name;
@@ -129,7 +129,7 @@ export async function handlePickAudio(): Promise<void> {
   if (file) {
     if (exportFormat.value !== "mp4") {
       setExportFormat("mp4");
-      showToast("已自动切换为 MP4 短视频格式以承载音频");
+      showToast("已自动切换为 MP4 短视频格式以承载音频", "info");
     }
     bgmPath.value = file;
     const slashIdx = Math.max(file.lastIndexOf("/"), file.lastIndexOf("\\"));

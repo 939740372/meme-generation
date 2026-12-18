@@ -36,14 +36,14 @@ export const historyList = ref<ExportRecord[]>([]);
 
 export async function revealExportFile(path: string): Promise<void> {
   if (!isDesktop.value) {
-    showToast("请在桌面模式中使用此功能");
+    showToast("请在桌面模式中使用此功能", "info");
     return;
   }
   try {
     await revealFileInDir(path);
     showToast("已在访达/资源管理器中定位文件");
   } catch {
-    showToast("无法定位文件，可能已被移动或删除");
+    showToast("无法定位文件，可能已被移动或删除", "error");
   }
 }
 
@@ -56,7 +56,7 @@ export async function copyExportFile(path: string): Promise<void> {
       showToast("已复制文件路径到剪贴板");
     }
   } catch {
-    showToast("复制失败");
+    showToast("复制失败", "error");
   }
 }
 
@@ -72,7 +72,7 @@ export async function loadHistoryPlan(record: ExportRecord): Promise<void> {
         inputPath.value = p.inputPath;
         setupVideoPreview(p.inputPath);
       } catch {
-        showToast("源视频文件已被移动，已恢复其他参数");
+        showToast("源视频文件已被移动，已恢复其他参数", "info");
       }
     } else {
       inputPath.value = p.inputPath;

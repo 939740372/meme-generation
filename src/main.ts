@@ -1,6 +1,8 @@
+// 全局样式先于任何组件加载：令牌 → 基础样式，组件 <style scoped> 在其后注入并可覆盖基础规则。
+import "./styles/tokens.css";
+import "./styles/base.css";
 import { createApp } from "vue";
 import App from "./App.vue";
-import "./styles.css";
 
 if (import.meta.env.DEV && location.hash === "#ui-gallery") {
   void mountUiGallery();
@@ -13,10 +15,6 @@ if (import.meta.env.DEV && location.hash === "#ui-gallery") {
  * 生产构建中 import.meta.env.DEV 恒为 false，整个分支与动态导入被剔除。
  */
 async function mountUiGallery(): Promise<void> {
-  // 预览页只展示新设计系统：移除旧全局样式（其 :root 令牌与元素规则会干扰控件外观）
-  document.querySelectorAll('style[data-vite-dev-id$="/src/styles.css"]').forEach((node) => node.remove());
-  await import("./styles/tokens.css");
-  await import("./styles/base.css");
   const { default: UiGallery } = await import("./dev/UiGallery.vue");
   createApp(UiGallery).mount("#app");
 }

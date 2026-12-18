@@ -57,7 +57,7 @@ export function setupVideoPreview(filePath: string): void {
 export function togglePlayPreview(): void {
   if (!previewVideoRef.value) {
     if (!isNativeVideoSupported.value) {
-      showToast("当前格式已启用逐帧高清预览，拖动时间轴即可查看每一帧");
+      showToast("当前格式已启用逐帧高清预览，拖动时间轴即可查看每一帧", "info");
     }
     return;
   }
