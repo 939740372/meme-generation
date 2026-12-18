@@ -1,0 +1,952 @@
+//! Integration tests with the real FFmpeg sidecar, run with
+//! `cargo test -- --ignored` (docs/features/frame-editor/implementation.md §4).
+//!
+//! The tests drive the code behind the commands — `start_render` (render_gif),
+//! `frames::run_extract_frames` (extract_frames) and `frames::run_frame_preview`
+//! (render_frame_preview) — or run graphs built by the export's own functions.
+//! The input is a luma-coded clip: 64×36 at 20 fps for 2 s, where source frame
+//! `i` is flat with luma `20 + 5i`, so one pixel per output frame tells which
+//! frame it shows. Without FFmpeg every test prints a note and passes.
+
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use base64::Engine as _;
+
+use crate::{
+    build_ffmpeg_args_with_hw, build_filter_graph, build_filter_graph_with_font, cancel_task,
+    detect_system_font, escape_drawtext,
+    frame_edits::{self, FrameEdits, FrameHold, FrameOverride, FrameRange},
+    frames::{self, TempDirGuard},
+    input_args, new_hidden_command, path_to_string, probe_media, resolve_binary, start_render,
+    sticker_input_args, validate_render_plan, HardwareAccelerationInfo, ImageAdjustments, ImageOverlay,
+    RenderEmitter, RenderEvent, RenderPlan, RenderState, TextOverlay, BASE64,
+};
+
+const WIDTH: usize = 64;
+const HEIGHT: usize = 36;
+const SOURCE_FPS: f64 = 20.0;
+const SOURCE_FRAMES: usize = 40;
+const FPS: u32 = 10;
+/// The luma-coded clip. Luma stays inside the limited range (16–235), so every
+/// frame reads back as a distinct value (about 5.8 apart after expansion).
+const LUMA_CLIP: &str = "color=c=black:s=64x36:r=20:d=2,format=yuv420p,geq=lum='20+5*N':cb=128:cr=128";
+
+// ---------------------------------------------------------------------------
+// FFmpeg helpers
+
+/// Whether the FFmpeg and FFprobe the app would use can run.
+fn ffmpeg_available() -> bool {
+    let runs = |name: &str| {
+        new_hidden_command(resolve_binary(name))
+            .arg("-version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+    };
+    let available = runs("ffmpeg") && runs("ffprobe");
+    if !available {
+        eprintln!(
+            "skipped: FFmpeg not found (add the sidecar to src-tauri/binaries or set FFMPEG_BINARY and FFPROBE_BINARY)"
+        );
+    }
+    available
+}
+
+fn path_str(path: &Path) -> &str {
+    path.to_str().expect("UTF-8 test path")
+}
+
+fn unique_name(prefix: &str) -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    format!("meme-it-{prefix}-{nanos}-{}", COUNTER.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Runs FFmpeg and returns its stdout; panics with its error output on failure.
+fn ffmpeg<S: AsRef<str>>(args: &[S]) -> Vec<u8> {
+    let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
+    let output = new_hidden_command(resolve_binary("ffmpeg"))
+        .args(["-hide_banner", "-loglevel", "error"])
+        .args(&args)
+        .output()
+        .expect("run ffmpeg");
+    assert!(
+        output.status.success(),
+        "ffmpeg {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
+fn ffprobe(args: &[&str]) -> String {
+    let output = new_hidden_command(resolve_binary("ffprobe"))
+        .args(["-v", "error"])
+        .args(args)
+        .output()
+        .expect("run ffprobe");
+    assert!(
+        output.status.success(),
+        "ffprobe {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("UTF-8 ffprobe output")
+}
+
+/// Video stream holding the animation: AVIF files put a still image first.
+fn video_stream(path: &Path) -> usize {
+    usize::from(path.extension().is_some_and(|extension| extension == "avif"))
+}
+
+/// Decoded frame count (`ffprobe -count_frames`).
+fn counted_frames(path: &Path) -> usize {
+    let stream = format!("v:{}", video_stream(path));
+    let count = ffprobe(&[
+        "-count_frames", "-select_streams", &stream, "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0",
+        path_str(path),
+    ]);
+    count.trim().parse().unwrap_or_else(|_| panic!("frame count of {path:?}: {count:?}"))
+}
+
+/// Display duration of every frame in seconds.
+fn frame_durations(path: &Path) -> Vec<f64> {
+    let stream = format!("v:{}", video_stream(path));
+    ffprobe(&["-select_streams", &stream, "-show_entries", "packet=duration_time", "-of", "csv=p=0", path_str(path)])
+        .lines()
+        .filter_map(|line| line.split(',').next().filter(|value| !value.trim().is_empty()))
+        .map(|value| value.trim().parse().unwrap_or_else(|_| panic!("duration {value:?} of {path:?}")))
+        .collect()
+}
+
+/// Pixel (`x`, `y`) of every frame in `pix_fmt` (gray: 1 byte, rgb24: 3 bytes).
+fn pixel_track(path: &Path, x: usize, y: usize, pix_fmt: &str) -> Vec<u8> {
+    ffmpeg(&[
+        "-i", path_str(path), "-map", &format!("0:v:{}", video_stream(path)), "-fps_mode", "passthrough",
+        "-vf", &format!("format={pix_fmt},crop=1:1:{x}:{y}"), "-f", "rawvideo", "-pix_fmt", pix_fmt, "-",
+    ])
+}
+
+/// Luma of the centre pixel of every frame: tells which source frame a frame shows.
+fn lumas(path: &Path) -> Vec<u8> {
+    pixel_track(path, WIDTH / 2, HEIGHT / 2, "gray")
+}
+
+fn no_hw() -> HardwareAccelerationInfo {
+    HardwareAccelerationInfo {
+        supported: false,
+        engine: "None".to_string(),
+        encoder: "libx264".to_string(),
+        description: String::new(),
+    }
+}
+
+/// Frames leaving `graph` when it runs on the export's own inputs, as raw
+/// `pix_fmt` frames: exactly what the encoder would receive, so frames can be
+/// compared without encoder loss.
+fn graph_frames(plan: &RenderPlan, graph: &str, pix_fmt: &str) -> Vec<Vec<u8>> {
+    let mut args = input_args(plan, &no_hw());
+    args.extend(sticker_input_args(plan));
+    args.extend(
+        ["-filter_complex", graph, "-map", "[vout]", "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", pix_fmt, "-"]
+            .map(String::from),
+    );
+    let raw = ffmpeg(&args);
+    let width = plan.output_width as usize;
+    let channels = if pix_fmt == "rgb24" { 3 } else { 1 };
+    let frame_bytes = width * (width * HEIGHT / WIDTH) * channels;
+    assert!(!raw.is_empty() && raw.len() % frame_bytes == 0, "{} bytes of raw video", raw.len());
+    raw.chunks(frame_bytes).map(<[u8]>::to_vec).collect()
+}
+
+/// `graph_frames` of the plan's export graph (`build_filter_graph`, system font).
+fn export_frames(plan: &RenderPlan) -> Vec<Vec<u8>> {
+    graph_frames(plan, &build_filter_graph(plan), "gray")
+}
+
+fn mean(frame: &[u8]) -> f64 {
+    frame.iter().map(|&value| f64::from(value)).sum::<f64>() / frame.len() as f64
+}
+
+/// Exactly the frames in `changed` differ from `reference`; all others are identical.
+fn assert_only_changed(frames: &[Vec<u8>], reference: &[Vec<u8>], changed: &[usize], context: &str) {
+    assert_eq!(frames.len(), reference.len(), "{context}: frame count");
+    let differing: Vec<usize> = (0..frames.len()).filter(|&k| frames[k] != reference[k]).collect();
+    assert_eq!(differing, changed, "{context}: frames that differ from the reference");
+}
+
+fn assert_lumas(actual: &[u8], expected: &[u8], tolerance: u8, context: &str) {
+    let close = actual.len() == expected.len()
+        && actual.iter().zip(expected).all(|(a, e)| a.abs_diff(*e) <= tolerance);
+    assert!(close, "{context}:\n  actual   {actual:?}\n  expected {expected:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Fixture
+
+/// Scratch directory (removed on drop) with the luma-coded clip.
+struct Clip {
+    dir: TempDirGuard,
+    input: PathBuf,
+    /// Read-back luma of every source frame.
+    source: Vec<u8>,
+    state: RenderState,
+}
+
+impl Clip {
+    fn new(name: &str) -> Self {
+        let dir = TempDirGuard::new(env::temp_dir().join(unique_name(name)));
+        fs::create_dir_all(dir.path()).unwrap();
+        let input = dir.path().join("luma.mkv");
+        ffmpeg(&["-f", "lavfi", "-i", LUMA_CLIP, "-c:v", "ffv1", path_str(&input)]);
+        let source = lumas(&input);
+        assert_eq!(source.len(), SOURCE_FRAMES);
+        Clip { dir, input, source, state: RenderState::default() }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    /// Stands in for the instance root (frame sets and graph files).
+    fn root(&self) -> PathBuf {
+        self.path("root")
+    }
+
+    fn plan(&self, format: &str, preset: Option<&str>) -> RenderPlan {
+        RenderPlan {
+            input_path: path_str(&self.input).to_string(),
+            output_path: path_str(&self.path(&format!("out.{format}"))).to_string(),
+            start_secs: 0.0,
+            end_secs: 2.0,
+            output_width: WIDTH as u32,
+            fps: FPS,
+            format: Some(format.to_string()),
+            video_filter: preset.map(String::from),
+            hw_accel: Some("disabled".to_string()),
+            source_width: Some(WIDTH as u32),
+            source_height: Some(HEIGHT as u32),
+            ..Default::default()
+        }
+    }
+
+    /// Graph files left in the temp root.
+    fn graph_files(&self) -> usize {
+        fs::read_dir(self.root().join(frames::GRAPHS_DIR)).map_or(0, Iterator::count)
+    }
+}
+
+/// A frame set of `frame_count` frames for `plan` without any edit.
+fn frame_set(plan: &RenderPlan, frame_count: u32) -> FrameEdits {
+    FrameEdits {
+        frame_count,
+        signature: frame_edits::plan_frame_signature(plan).unwrap(),
+        ..Default::default()
+    }
+}
+
+/// White text on an opaque white box that covers the centre pixel.
+fn box_text() -> TextOverlay {
+    TextOverlay {
+        text: "MEME".to_string(),
+        x: 18,
+        y: 12,
+        size: 12,
+        color: "#ffffff".to_string(),
+        use_box: Some(true),
+        box_color: Some("#ffffff".to_string()),
+        box_opacity: Some(1.0),
+        ..Default::default()
+    }
+}
+
+fn rotated_text() -> TextOverlay {
+    TextOverlay { rotation: Some(15), ..box_text() }
+}
+
+fn italic_text() -> TextOverlay {
+    TextOverlay { is_italic: Some(true), ..box_text() }
+}
+
+/// Arc text: one rotated pad per character; the middle one sits on the centre.
+fn arc_text() -> TextOverlay {
+    TextOverlay {
+        text: "MEMES".to_string(),
+        x: 14,
+        arc_radius: Some(50),
+        ..box_text()
+    }
+}
+
+fn ranged(layer: TextOverlay, start: u32, end: u32) -> TextOverlay {
+    TextOverlay { frame_range: Some(FrameRange { start, end }), ..layer }
+}
+
+// ---------------------------------------------------------------------------
+// Export runner
+
+/// Runs an export through `start_render` (the body of `render_gif`) with graph
+/// files under the clip's root; `on_event` sees every event as it is emitted.
+fn run_export(
+    clip: &Clip,
+    plan: RenderPlan,
+    on_event: impl Fn(&RenderEvent) + Send + Sync + 'static,
+) -> Vec<RenderEvent> {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let emit: RenderEmitter = Arc::new(move |event| {
+        on_event(&event);
+        sink.lock().unwrap().push(event);
+    });
+    let (task_id, supervisor) = start_render(emit, &clip.state, plan, Some(&clip.root()))
+        .unwrap_or_else(|error| panic!("start_render: {} {}", error.code, error.message));
+    supervisor.join().expect("render thread");
+    let events = events.lock().unwrap().clone();
+    let event_task = |event: &RenderEvent| match event {
+        RenderEvent::Progress(event) => event.task_id.clone(),
+        RenderEvent::Completed(event) => event.task_id.clone(),
+        RenderEvent::Failed(event) => event.task_id.clone(),
+        RenderEvent::Cancelled(event) => event.task_id.clone(),
+    };
+    assert!(events.iter().all(|event| event_task(event) == task_id), "{events:?}");
+    assert!(clip.state.processes.lock().unwrap().is_empty(), "the export unregisters its process");
+    events
+}
+
+/// A successful export: progress starts at 2, never goes back and ends at 100,
+/// then `render_completed`. Returns the output file.
+fn export(clip: &Clip, plan: RenderPlan) -> PathBuf {
+    let events = run_export(clip, plan, |_| {});
+    let progress: Vec<f32> = events
+        .iter()
+        .filter_map(|event| match event {
+            RenderEvent::Progress(progress) => Some(progress.progress),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(progress.first(), Some(&2.0), "{events:?}");
+    assert_eq!(progress.last(), Some(&100.0), "{events:?}");
+    assert!(progress.windows(2).all(|pair| pair[0] <= pair[1]), "progress went back: {progress:?}");
+    match events.last() {
+        Some(RenderEvent::Completed(done)) => {
+            assert!(done.output_bytes > 0);
+            assert_eq!(clip.graph_files(), 0, "graph file removed after the export");
+            PathBuf::from(&done.output_path)
+        }
+        other => panic!("export did not complete: {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frame set and timing (speed preset × format)
+
+/// Source frame whose read-back luma is closest to `luma` (they are ~5.8 apart).
+fn nearest_source_frame(source: &[u8], luma: u8) -> usize {
+    let (index, distance) = source
+        .iter()
+        .map(|value| value.abs_diff(luma))
+        .enumerate()
+        .min_by_key(|&(_, distance)| distance)
+        .expect("source frames");
+    assert!(distance <= 2, "luma {luma} matches no source frame");
+    index
+}
+
+/// Frame-set indices an export shows, in output order: skipped frames left
+/// out, held frames repeated, everything reversed for the reverse preset.
+fn expected_sequence(frame_count: u32, skipped: &[u32], holds: &[(u32, u32)], reverse: bool) -> Vec<u32> {
+    let mut sequence = Vec::new();
+    for frame in (0..frame_count).filter(|frame| !skipped.contains(frame)) {
+        let repeat = holds.iter().find(|(held, _)| *held == frame).map_or(1, |(_, repeat)| *repeat);
+        sequence.extend(std::iter::repeat_n(frame, repeat as usize));
+    }
+    if reverse {
+        sequence.reverse();
+    }
+    sequence
+}
+
+/// Extracts the frame set for `preset`, checks it against the source, then
+/// exports it to every format with and without skips/holds: each export has
+/// exactly the expected frames, in the expected order, each lasting 1/F (2/F
+/// for slow05x).
+fn check_speed_preset(name: &str, preset: Option<&str>) {
+    if !ffmpeg_available() {
+        return;
+    }
+    let clip = Clip::new(name);
+    let root = clip.root();
+    let sample_fps = frame_edits::sample_fps(FPS, preset);
+
+    // extract_frames: one JPEG per base-chain frame, numbered from 0.
+    // Extraction task ids are reserved process-wide: one per test.
+    let task_id = format!("it-frames-{name}");
+    let set = frames::run_extract_frames(&clip.state, clip.plan("gif", preset), &task_id, &root, &|_, _| {})
+        .unwrap_or_else(|error| panic!("{name}: extract_frames: {} {}", error.code, error.message));
+    let n = set.frame_count;
+    assert_eq!(n, frame_edits::estimate_frame_count(0.0, 2.0, sample_fps), "{name}: frame set size");
+    assert_eq!(fs::read_dir(&set.dir).unwrap().count(), n as usize, "{name}: files in the frame set");
+    let mut base = Vec::new();
+    let mut shown = Vec::new();
+    for (k, frame) in set.frames.iter().enumerate() {
+        assert_eq!(frame.index as usize, k);
+        assert!(frame.path.ends_with(&format!("frame_{k:05}.jpg")), "{name}: {}", frame.path);
+        let luma = lumas(Path::new(&frame.path));
+        assert_eq!(luma.len(), 1);
+        let source_index = nearest_source_frame(&clip.source, luma[0]);
+        // `fps` keeps, for each output slot, the last source frame that rounds
+        // to it: the frame shown is within half a slot of the slot time sourceMs.
+        let shown_ms = source_index as f64 * 1000.0 / SOURCE_FPS;
+        assert!(
+            (shown_ms - frame.source_ms as f64).abs() <= 500.0 / sample_fps,
+            "{name}: frame {k} (sourceMs {}) shows source frame {source_index} ({shown_ms} ms)",
+            frame.source_ms
+        );
+        base.push(luma[0]);
+        shown.push(source_index);
+    }
+    assert!(shown.windows(2).all(|pair| pair[0] < pair[1]), "{name}: source order {shown:?}");
+
+    let skipped = [3, 7];
+    let holds = [(n / 2, 2), (n - 1, 3)];
+    let edits = FrameEdits {
+        skipped_frames: skipped.to_vec(),
+        holds: holds.iter().map(|&(frame, repeat)| FrameHold { frame, repeat }).collect(),
+        ..frame_set(&clip.plan("gif", preset), n)
+    };
+    assert_eq!(edits.signature, set.signature);
+    let reverse = preset == Some("reverse");
+    let frame_secs = if preset == Some("slow05x") { 2.0 } else { 1.0 } / f64::from(FPS);
+    for format in ["gif", "webp", "mp4", "avif"] {
+        let plain = clip.plan(format, preset);
+        let edited = RenderPlan { frame_edits: Some(edits.clone()), ..plain.clone() };
+        for (label, plan, sequence) in [
+            ("unedited", plain, expected_sequence(n, &[], &[], reverse)),
+            ("skip 3,7 + holds", edited, expected_sequence(n, &skipped, &holds, reverse)),
+        ] {
+            let context = format!("{name} {format} {label}");
+            let output = export(&clip, plan);
+            assert_eq!(counted_frames(&output), sequence.len(), "{context}: frame count");
+            let expected: Vec<u8> = sequence.iter().map(|&k| base[k as usize]).collect();
+            // Neighbouring frames differ by ≥ 11 luma levels; lossy encoders stay within 5.
+            assert_lumas(&lumas(&output), &expected, 5, &context);
+            let durations = frame_durations(&output);
+            assert!(
+                durations.len() == sequence.len()
+                    && durations.iter().all(|duration| (duration - frame_secs).abs() < 0.0015),
+                "{context}: every frame lasts {frame_secs}s: {durations:?}"
+            );
+        }
+    }
+    frames::release_frames_in(&root, &set.dir).unwrap();
+    assert!(!Path::new(&set.dir).exists());
+}
+
+#[test]
+#[ignore = "runs the FFmpeg sidecar"]
+fn frame_set_and_timing_match_every_format_at_normal_speed() {
+    check_speed_preset("normal", None);
+}
+
+#[test]
+#[ignore = "runs the FFmpeg sidecar"]
+fn frame_set_and_timing_match_every_format_with_fast2x() {
+    check_speed_preset("fast2x", Some("fast2x"));
+}
+
+#[test]
+#[ignore = "runs the FFmpeg sidecar"]
+fn frame_set_and_timing_match_every_format_with_slow05x() {
+    check_speed_preset("slow05x", Some("slow05x"));
+}
+
+#[test]
+#[ignore = "runs the FFmpeg sidecar"]
+fn frame_set_and_timing_match_every_format_with_reverse() {
+    check_speed_preset("reverse", Some("reverse"));
+}
+
+// ---------------------------------------------------------------------------
+// Per-frame enable
+
+#[test]
+#[ignore = "runs the FFmpeg sidecar"]
+fn per_frame_edits_change_only_their_frames() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let clip = Clip::new("enable");
+    // MP4 graphs end in format=yuv420p: the raw frames are what the encoder gets.
+    let plan = clip.plan("mp4", None);
+    let set = frame_set(&plan, 20);
+    let with_edits = |edits: FrameEdits, plan: &RenderPlan| RenderPlan { frame_edits: Some(edits), ..plan.clone() };
+    let base = export_frames(&plan);
+    assert_eq!(base.len(), 20);
+
+    // Adjustment override on frame 4.
+    let brighter = ImageAdjustments { brightness: Some(40), ..Default::default() };
+    let override_4 = FrameOverride { frame: 4, adjustments: Some(brighter), effect: None };
+    let bright = export_frames(&with_edits(FrameEdits { overrides: vec![override_4], ..set.clone() }, &plan));
+    assert_only_changed(&bright, &base, &[4], "brightness override");
+    assert!(mean(&bright[4]) > mean(&base[4]) + 20.0);
+
+    // Effect on frame 6.
+    let invert_6 = FrameOverride { frame: 6, effect: Some("invert".to_string()), ..Default::default() };
+    let inverted = export_frames(&with_edits(FrameEdits { overrides: vec![invert_6], ..set.clone() }, &plan));
+    assert_only_changed(&inverted, &base, &[6], "invert effect");
+    let invert_preset = export_frames(&RenderPlan { video_filter: Some("invert".to_string()), ..plan.clone() });
+    assert!(inverted[6] == invert_preset[6], "frame 6 is inverted like the invert preset does");
+
+    // An override replaces the global adjustments on its frame instead of adding to them.
+    let global = ImageAdjustments { brightness: Some(40), vignette: Some(true), ..Default::default() };
+    let local = ImageAdjustments { contrast: Some(60), ..Default::default() };
+    let adjusted = |adjustments: &ImageAdjustments| RenderPlan {
+        image_adjustments: Some(adjustments.clone()),
+        ..plan.clone()
+    };
+    let override_9 = FrameOverride { frame: 9, adjustments: Some(local.clone()), effect: None };
+    let mixed = export_frames(&with_edits(FrameEdits { overrides: vec![override_9], ..set.clone() }, &adjusted(&global)));
+    let global_only = export_frames(&adjusted(&global));
+    assert!(mixed[..9] == global_only[..9], "frames before the override are untouched");
+    assert!(mixed[9] != global_only[9] && mixed[9] == export_frames(&adjusted(&local))[9], "frame 9 shows only the override's adjustments");
+    // vignette dithers with a generator that advances per processed pixel, so
+    // after the frame it skipped its noise is shifted by at most one level
+    // (two after the limited-to-full range expansion of the gray read-back).
+    for (k, (frame, reference)) in mixed.iter().zip(&global_only).enumerate().skip(10) {
+        let max = frame.iter().zip(reference).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        let differing = frame.iter().zip(reference).filter(|(a, b)| a != b).count();
+        assert!(max <= 2, "frame {k} keeps the global adjustments: {differing} pixels differ, by up to {max}");
+    }
+
+    // Text frame ranges: drawtext enable, the rotated pad's overlay, every arc character's overlay.
+    for (label, layer) in [("drawtext", box_text()), ("rotated pad", rotated_text()), ("arc pads", arc_text())] {
+        let text = RenderPlan {
+            text_layers: Some(vec![ranged(layer, 5, 8)]),
+            frame_edits: Some(set.clone()),
+            ..plan.clone()
+        };
+        assert_only_changed(&export_frames(&text), &base, &[5, 6, 7, 8], label);
+    }
+
+    // Reverse runs after the overlays: text on source frames 1–2 is on output frames 17 and 18.
+    let reverse = clip.plan("mp4", Some("reverse"));
+    let reversed = export_frames(&reverse);
+    assert!(reversed.iter().rev().eq(base.iter()), "reverse only reorders frames");
+    let text = RenderPlan {
+        text_layers: Some(vec![ranged(box_text(), 1, 2)]),
+        frame_edits: Some(frame_set(&reverse, 20)),
+        ..reverse.clone()
+    };
+    assert_only_changed(&export_frames(&text), &reversed, &[17, 18], "reversed text range");
+}
+
+// ---------------------------------------------------------------------------
+// drawtext escaping
+
+#[test]
+#[ignore = "runs the FFmpeg sidecar"]
+fn escaped_drawtext_renders_like_textfile() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let Some(font) = detect_system_font() else {
+        eprintln!("skipped: no system font for drawtext");
+        return;
+    };
+    let clip = Clip::new("escape");
+    // Wide enough for the whole text to be visible; text positions in output pixels.
+    let plan = RenderPlan {
+        output_width: 320,
+        source_width: Some(320),
+        source_height: Some(180),
+        ..clip.plan("mp4", None)
+    };
+    let plain = graph_frames(&plan, &build_filter_graph_with_font(&plan, Some(&font)), "gray");
+    let text_file = clip.path("text.txt");
+    for content in ["it's 100% a\\b: c, d [x];", "  %{pts} 5%% ''\\\\ 中文:=;  "] {
+        fs::write(&text_file, content).unwrap();
+        for rotation in [None, Some(12)] {
+            let layer = TextOverlay {
+                text: content.to_string(),
+                x: 4,
+                y: 60,
+                size: 16,
+                color: "#ffffff".to_string(),
+                rotation,
+                ..Default::default()
+            };
+            let text_plan = RenderPlan { text_layers: Some(vec![layer]), ..plan.clone() };
+            let graph = build_filter_graph_with_font(&text_plan, Some(&font));
+            let inline = format!("text='{}'", escape_drawtext(content));
+            assert_eq!(graph.matches(&inline).count(), 1, "{graph}");
+            // The same drawtext reading the text from a file (no escaping involved).
+            let from_file = graph.replacen(&inline, &format!("textfile='{}'", escape_drawtext(path_str(&text_file))), 1);
+            let rendered = graph_frames(&text_plan, &graph, "gray");
+            assert!(rendered != plain, "{content:?}: the text is drawn");
+            assert!(
+                rendered == graph_frames(&text_plan, &from_file, "gray"),
+                "{content:?} (rotation {rotation:?}) renders differently from textfile="
+            );
+        }
+    }
+
+    // Font paths with `:` and `\` (Windows drive letters and separators) and `'`
+    // reach FreeType intact: the same glyphs as through the plain path.
+    #[cfg(unix)]
+    {
+        let odd_dir = clip.path("C:\\Fonts\\it's");
+        fs::create_dir_all(&odd_dir).unwrap();
+        let odd_font = odd_dir.join("font file.ttc");
+        std::os::unix::fs::symlink(&font, &odd_font).unwrap();
+        let text_plan = RenderPlan {
+            text_layers: Some(vec![TextOverlay { x: 4, y: 60, size: 24, ..box_text() }]),
+            ..plan.clone()
+        };
+        let graph = build_filter_graph_with_font(&text_plan, Some(path_str(&odd_font)));
+        assert!(graph.contains("fontfile='"), "{graph}");
+        assert!(
+            graph_frames(&text_plan, &graph, "gray")
+                == graph_frames(&text_plan, &build_filter_graph_with_font(&text_plan, Some(&font)), "gray"),
+            "font path {odd_font:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GIF palette (B4) and WebP advanced text (B6)
+
+#[test]
+#[ignore = "runs the FFmpeg sidecar"]
+fn gif_palette_keeps_a_colour_only_the_last_frame_has() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let clip = Clip::new("palette");
+    let plan = clip.plan("gif", None);
+    // A red box on the last frame only (a text layer with a frame range).
+    let red = TextOverlay {
+        text: "I".to_string(),
+        x: 28,
+        color: "#ff0000".to_string(),
+        box_color: Some("#ff0000".to_string()),
+        ..ranged(box_text(), 19, 19)
+    };
+    let output = export(
+        &clip,
+        RenderPlan {
+            text_layers: Some(vec![red]),
+            frame_edits: Some(frame_set(&plan, 20)),
+            ..plan
+        },
+    );
+    let rgb = pixel_track(&output, WIDTH / 2, HEIGHT / 2, "rgb24");
+    assert_eq!(rgb.len(), 20 * 3);
+    let (before, last) = (&rgb[54..57], &rgb[57..60]);
+    assert!(last[0] > 200 && last[1] < 60 && last[2] < 60, "last frame is red: {last:?}");
+    assert!(
+        before[0].abs_diff(before[1]) <= 8 && before[1].abs_diff(before[2]) <= 8,
+        "frame 18 stays gray: {before:?}"
+    );
+}
+
+#[test]
+#[ignore = "runs the FFmpeg sidecar"]
+fn webp_exports_rotated_italic_and_arc_text() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let clip = Clip::new("webp-text");
+    for (label, layer) in [("rotated", rotated_text()), ("italic", italic_text()), ("arc", arc_text())] {
+        let output = export(&clip, RenderPlan { text_layers: Some(vec![layer]), ..clip.plan("webp", None) });
+        assert_eq!(counted_frames(&output), 20, "{label}");
+        let centre = lumas(&output);
+        assert!(centre.iter().all(|&value| value >= 220), "{label}: text box on every frame: {centre:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Graph files and cancellation
+
+#[test]
+#[ignore = "runs the FFmpeg sidecar"]
+fn long_graph_runs_from_a_file_that_is_removed_afterwards() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let clip = Clip::new("graph-file");
+    // Four 10-character arc layers (one pad and overlay per character), no frame edits.
+    let layers = (0..4)
+        .map(|row| TextOverlay {
+            text: "LONG GRAPH".to_string(),
+            x: 2,
+            y: 1 + row * 9,
+            size: 8,
+            color: "#ffffff".to_string(),
+            arc_radius: Some(40),
+            ..Default::default()
+        })
+        .collect();
+    let plan = RenderPlan { text_layers: Some(layers), ..clip.plan("gif", None) };
+    let graph = build_filter_graph(&plan);
+    assert!(graph.len() > frames::GRAPH_FILE_THRESHOLD, "graph has only {} bytes", graph.len());
+
+    // `starting` is reported once FFmpeg runs: the graph must be in its file then.
+    let seen = Arc::new(Mutex::new(None));
+    let record = seen.clone();
+    let graphs = clip.root().join(frames::GRAPHS_DIR);
+    let events = run_export(&clip, plan, move |event| {
+        if let RenderEvent::Progress(progress) = event {
+            if progress.stage == "starting" {
+                *record.lock().unwrap() = fs::read_to_string(graphs.join(format!("{}.txt", progress.task_id))).ok();
+            }
+        }
+    });
+    assert_eq!(seen.lock().unwrap().as_deref(), Some(graph.as_str()), "graph file content");
+    let Some(RenderEvent::Completed(done)) = events.last() else {
+        panic!("export did not complete: {events:?}");
+    };
+    assert_eq!(counted_frames(Path::new(&done.output_path)), 20);
+    assert_eq!(clip.graph_files(), 0, "graph file removed after the export");
+}
+
+#[test]
+#[ignore = "runs the FFmpeg sidecar"]
+fn cancelled_export_leaves_no_output_or_graph_file() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let clip = Clip::new("cancel");
+    let plan = clip.plan("mp4", None);
+    // Frame edits: the graph goes through a file.
+    let plan = RenderPlan { frame_edits: Some(frame_set(&plan, 20)), ..plan };
+    let output = PathBuf::from(&plan.output_path);
+    let state = clip.state.clone();
+    // cancel_render as soon as the export reports that FFmpeg runs.
+    let events = run_export(&clip, plan, move |event| {
+        if let RenderEvent::Progress(progress) = event {
+            if progress.stage == "starting" {
+                cancel_task(&state, &progress.task_id).unwrap();
+            }
+        }
+    });
+    assert!(matches!(events.last(), Some(RenderEvent::Cancelled(_))), "{events:?}");
+    assert!(!output.exists(), "partial output removed");
+    assert_eq!(clip.graph_files(), 0, "graph file removed");
+    assert_eq!(cancel_task(&clip.state, "render-0").unwrap_err().code, "TASK_NOT_FOUND");
+}
+
+// ---------------------------------------------------------------------------
+// Single-frame preview
+
+/// `render_frame_preview` of `frame` as raw RGB.
+fn preview_rgb(clip: &Clip, plan: &RenderPlan, frame: u32) -> Vec<u8> {
+    let url = frames::run_frame_preview(&clip.state, plan.clone(), frame, Some(&clip.root()))
+        .unwrap_or_else(|error| panic!("preview of frame {frame}: {} {}", error.code, error.message));
+    let png = BASE64
+        .decode(url.strip_prefix("data:image/png;base64,").expect("PNG data URL"))
+        .unwrap();
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"), "PNG signature");
+    let file = clip.path(&format!("preview-{frame}.png"));
+    fs::write(&file, png).unwrap();
+    let rgb = ffmpeg(&["-i", path_str(&file), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);
+    assert_eq!(rgb.len(), WIDTH * HEIGHT * 3);
+    rgb
+}
+
+#[test]
+#[ignore = "runs the FFmpeg sidecar"]
+fn frame_preview_equals_the_exported_frame() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let clip = Clip::new("preview");
+    let sticker = clip.path("sticker.png");
+    ffmpeg(&["-f", "lavfi", "-i", "color=c=red:s=16x16", "-frames:v", "1", path_str(&sticker)]);
+    let base = RenderPlan {
+        image_overlay: Some(ImageOverlay { path: path_str(&sticker).to_string(), x: 4, y: 4, width: 16 }),
+        image_adjustments: Some(ImageAdjustments { brightness: Some(20), ..Default::default() }),
+        text_layers: Some(vec![ranged(rotated_text(), 5, 12), ranged(box_text(), 8, 9)]),
+        ..clip.plan("mp4", None)
+    };
+    let local = ImageAdjustments { contrast: Some(50), ..Default::default() };
+    let edits = FrameEdits {
+        overrides: vec![
+            FrameOverride { frame: 7, effect: Some("invert".to_string()), ..Default::default() },
+            FrameOverride { frame: 9, adjustments: Some(local), effect: None },
+        ],
+        ..frame_set(&base, 20)
+    };
+    let plan = RenderPlan { frame_edits: Some(edits.clone()), ..base.clone() };
+    // Without skips or holds, export frame k is frame k; the export graph's
+    // frames and the preview's PNG both go through the same RGB conversion.
+    let exported = graph_frames(&plan, &build_filter_graph(&plan), "rgb24");
+    assert_eq!(exported.len(), 20);
+    for k in [0, 5, 7, 9, 19] {
+        assert!(preview_rgb(&clip, &plan, k) == exported[k as usize], "preview of frame {k}");
+    }
+
+    // Skips and holds only retime the export: frame 9, held twice after skipping
+    // frame 3, is exported at positions 8 and 9 and previewed the same.
+    let timed = RenderPlan {
+        frame_edits: Some(FrameEdits {
+            skipped_frames: vec![3],
+            holds: vec![FrameHold { frame: 9, repeat: 2 }],
+            ..edits
+        }),
+        ..base
+    };
+    let timed_frames = graph_frames(&timed, &build_filter_graph(&timed), "rgb24");
+    assert_eq!(timed_frames.len(), 20);
+    let preview = preview_rgb(&clip, &timed, 9);
+    assert!(timed_frames[8] == preview && timed_frames[9] == preview, "held frame 9");
+    assert_eq!(clip.graph_files(), 0, "preview graph files are removed");
+}
+
+// ---------------------------------------------------------------------------
+// Frame commands end to end (10 fps clip)
+
+/// Luma values within `tolerance` of `expected` (frame by frame).
+fn assert_close(actual: &[u8], expected: &[u8], tolerance: u8) {
+    assert_lumas(actual, expected, tolerance, "luma");
+}
+
+fn png_lumas(data_url: &str, path: &Path) -> Vec<u8> {
+    let png = BASE64
+        .decode(data_url.strip_prefix("data:image/png;base64,").expect("png data url"))
+        .unwrap();
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    fs::write(path, png).unwrap();
+    lumas(path)
+}
+
+#[test]
+#[ignore = "runs the FFmpeg sidecar"]
+fn extracts_previews_and_exports_with_ffmpeg() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let scratch = TempDirGuard::new(env::temp_dir().join(unique_name("frames")));
+    fs::create_dir_all(scratch.path()).unwrap();
+    let dir = scratch.path();
+    // 20 frames at 10 fps; frame k has luma 10k + 20 (read back as `source[k]`).
+    let input = dir.join("luma.mkv");
+    ffmpeg(&[
+        "-y", "-f", "lavfi", "-i", "color=c=black:s=64x36:r=10:d=2,format=yuv420p,geq=lum='10*N+20':cb=128:cr=128",
+        "-c:v", "ffv1", path_str(&input),
+    ]);
+    let source = lumas(&input);
+    assert_eq!(source.len(), 20);
+    let root = dir.join("1-1");
+    let state = RenderState::default();
+    let plan = RenderPlan {
+        input_path: path_to_string(&input).unwrap(),
+        output_path: path_to_string(&dir.join("out.gif")).unwrap(),
+        start_secs: 0.0,
+        end_secs: 2.0,
+        output_width: 64,
+        fps: 10,
+        format: Some("gif".to_string()),
+        hw_accel: Some("disabled".to_string()),
+        ..Default::default()
+    };
+
+    // Extraction: file index = frame n, one frame per base-chain output frame.
+    let reports = Mutex::new(Vec::new());
+    let report = |progress: f32, _: &str| reports.lock().unwrap().push(progress);
+    let set = frames::run_extract_frames(&state, plan.clone(), "frames-it", &root, &report).unwrap();
+    assert_eq!((set.frame_count, set.width, set.height), (20, 64, 36));
+    assert_eq!(set.signature, frame_edits::plan_frame_signature(&plan).unwrap());
+    assert_eq!(set.frames[7].source_ms, 700);
+    assert!(set.frames.iter().enumerate().all(|(k, frame)| frame.index as usize == k));
+    assert_eq!(reports.lock().unwrap().last(), Some(&100.0));
+    let extracted: Vec<u8> = set.frames.iter().flat_map(|frame| lumas(Path::new(&frame.path))).collect();
+    assert_close(&extracted, &source, 3);
+    assert!(state.processes.lock().unwrap().is_empty());
+
+    // fast2x samples every other source frame at sampleFps = fps / 2.
+    let fast_plan = RenderPlan { video_filter: Some("fast2x".to_string()), ..plan.clone() };
+    let fast = frames::run_extract_frames(&state, fast_plan, "frames-it-2x", &root, &|_, _| {}).unwrap();
+    assert_eq!((fast.frame_count, fast.sample_fps, fast.frames[3].source_ms), (10, 5.0, 600));
+    let fast_lumas: Vec<u8> = fast.frames.iter().flat_map(|frame| lumas(Path::new(&frame.path))).collect();
+    let every_other: Vec<u8> = source.iter().step_by(2).copied().collect();
+    assert_close(&fast_lumas, &every_other, 3);
+    frames::release_frames_in(&root, &fast.dir).unwrap();
+    assert!(!Path::new(&fast.dir).exists());
+
+    // Cancelling (what cancel_render does) as soon as FFmpeg runs removes the frames.
+    let cancel = |_: f32, _: &str| {
+        let processes = state.processes.lock().unwrap();
+        if let Some(process) = processes.get("frames-it-cancel") {
+            process.cancelled.store(true, Ordering::SeqCst);
+            let _ = process.child.lock().unwrap().kill();
+        }
+    };
+    let cancelled = frames::run_extract_frames(&state, plan.clone(), "frames-it-cancel", &root, &cancel);
+    assert_eq!(cancelled.err().unwrap().code, "CANCELLED");
+    assert!(!root.join(frames::FRAMES_DIR).join("frames-it-cancel").exists());
+    assert!(state.processes.lock().unwrap().is_empty());
+
+    // Preview of frame 7, without and with frame edits (graph file).
+    let png = dir.join("preview.png");
+    let preview = frames::run_frame_preview(&state, plan.clone(), 7, Some(&root)).unwrap();
+    assert_close(&png_lumas(&preview, &png), &source[7..8], 3);
+    let edits = FrameEdits {
+        frame_count: set.frame_count,
+        signature: set.signature.clone(),
+        overrides: vec![FrameOverride {
+            frame: 7,
+            effect: Some("invert".to_string()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let edited = RenderPlan { frame_edits: Some(edits.clone()), ..plan.clone() };
+    let inverted = frames::run_frame_preview(&state, edited.clone(), 7, Some(&root)).unwrap();
+    assert_close(&png_lumas(&inverted, &png), &[255 - source[7]], 3);
+    let untouched = frames::run_frame_preview(&state, edited.clone(), 6, Some(&root)).unwrap();
+    assert_close(&png_lumas(&untouched, &png), &source[6..7], 3);
+    assert_eq!(
+        frames::run_frame_preview(&state, edited.clone(), 20, Some(&root)).err().unwrap().code,
+        "FRAME_OUT_OF_RANGE"
+    );
+    let graphs = root.join(frames::GRAPHS_DIR);
+    assert_eq!(fs::read_dir(&graphs).unwrap().count(), 0, "preview graph files are removed");
+
+    // Export through -/filter_complex: skip frame 3, show frame 5 twice.
+    let export = RenderPlan {
+        frame_edits: Some(FrameEdits {
+            skipped_frames: vec![3],
+            holds: vec![FrameHold { frame: 5, repeat: 2 }],
+            ..edits
+        }),
+        ..plan.clone()
+    };
+    let media = probe_media(&input).unwrap();
+    validate_render_plan(&export, &media).unwrap();
+    let mut args = build_ffmpeg_args_with_hw(&export, &no_hw());
+    let graph_file = frames::use_graph_file_in(&mut args, true, &root, "render-it").unwrap().expect("graph file");
+    let position = args.iter().position(|arg| arg == "-/filter_complex").expect("-/filter_complex");
+    assert_eq!(Path::new(&args[position + 1]), graph_file.path());
+    let output = new_hidden_command(resolve_binary("ffmpeg")).args(&args).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    drop(graph_file);
+    assert_eq!(fs::read_dir(&graphs).unwrap().count(), 0);
+    let mut expected: Vec<u8> = source.clone();
+    expected.remove(3);
+    expected.insert(4, source[5]);
+    // Source frame 7 (output position 7: 0 1 2 4 5 5 6 7 …) is inverted in the export too.
+    expected[7] = 255 - source[7];
+    assert_close(&lumas(Path::new(&export.output_path)), &expected, 4);
+
+    frames::release_frames_in(&root, &set.dir).unwrap();
+    assert!(!Path::new(&set.dir).exists());
+    assert!(state.processes.lock().unwrap().is_empty());
+}

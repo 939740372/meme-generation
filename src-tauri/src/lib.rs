@@ -17,6 +17,8 @@ use std::{
 };
 use tauri::{AppHandle, Emitter, Manager, State};
 
+#[cfg(test)]
+mod ffmpeg_tests;
 mod frame_edits;
 mod frames;
 
