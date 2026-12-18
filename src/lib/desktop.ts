@@ -47,6 +47,10 @@ export interface TextOverlay {
   isItalic?: boolean;
   shadowOffset?: number;
   shadowColor?: string;
+  /** 源顺序帧号闭区间（发给 Rust）；只在计划带 frameEdits 时有效，否则 Rust 返回 INVALID_FRAME_EDITS。 */
+  frameRange?: FrameRange | null;
+  /** 源视频时间锚点（毫秒，前端用于历史/队列恢复；Rust 忽略）。 */
+  frameSpan?: FrameSpan | null;
 }
 
 export interface ImageOverlay {
@@ -122,6 +126,74 @@ export interface RenderPlan {
   bgmOverlay?: BgmOverlay | null;
   sourceWidth?: number;
   sourceHeight?: number;
+  /** 逐帧修改（帧号形式 + 帧集签名）；没有逐帧修改时不出现该字段。 */
+  frameEdits?: FrameEdits | null;
+}
+
+/* ---------- 逐帧模式（docs/features/frame-editor/design.md §4.1、§5） ---------- */
+
+/** 源顺序帧号闭区间；仅在 RenderPlan 带 frameEdits 时有效。 */
+export interface FrameRange {
+  start: number;
+  end: number;
+}
+
+/** 源视频时间（毫秒）闭区间；仅前端使用的编辑锚点。 */
+export interface FrameSpan {
+  startMs: number;
+  endMs: number;
+}
+
+/** 单帧特效（叠加在画质之上，design §4.6）。 */
+export type FrameEffect = "grayscale" | "invert" | "vintage" | "contrast";
+
+/** 单帧画质覆盖（覆盖全局画质）和/或单帧特效。 */
+export interface FrameOverride {
+  frame: number;
+  adjustments?: ImageAdjustments | null;
+  effect?: FrameEffect | null;
+}
+
+/** 定格：该帧总显示次数 repeat（2..=60）。 */
+export interface FrameHold {
+  frame: number;
+  repeat: number;
+}
+
+/** 随 RenderPlan 发送的逐帧修改（源顺序帧号）。frameCount / signature 必须原样取自抽帧结果。 */
+export interface FrameEdits {
+  /** 抽帧得到的真实帧数 N。 */
+  frameCount: number;
+  /** 抽帧返回的帧集签名（不透明字符串，不要构造或解析）。 */
+  signature: string;
+  overrides: FrameOverride[];
+  skippedFrames: number[];
+  holds: FrameHold[];
+}
+
+export interface ExtractedFrame {
+  index: number;
+  path: string;
+  sourceMs: number;
+}
+
+export interface FrameSetResult {
+  taskId: string;
+  dir: string;
+  width: number;
+  height: number;
+  fps: number;
+  sampleFps: number;
+  startSecs: number;
+  frameCount: number;
+  signature: string;
+  frames: ExtractedFrame[];
+}
+
+export interface FramesProgress {
+  taskId: string;
+  progress: number;
+  message: string;
 }
 
 export interface ExportRecord {
@@ -264,6 +336,150 @@ export function renderGif(plan: RenderPlan): Promise<string> {
 export function cancelRender(taskId: string): Promise<void> {
   requireDesktopRuntime();
   return invoke("cancel_render", { taskId });
+}
+
+/* ---------- 逐帧模式命令（frame-editor design §5） ---------- */
+
+/**
+ * 桌面命令失败：`code` 为 Rust AppError 的错误码（浏览器中为 `DESKTOP_REQUIRED`），
+ * `message` 为可直接展示的中文说明，`detail` 为 Rust 返回的原始说明（可能是 FFmpeg 的英文报错）。
+ */
+export class DesktopCommandError extends Error {
+  readonly code: string;
+  readonly detail: string;
+
+  constructor(code: string, message: string, detail = "") {
+    super(message);
+    this.name = "DesktopCommandError";
+    this.code = code;
+    this.detail = detail;
+  }
+}
+
+/** 从 invoke 的拒绝值（Rust AppError `{ code, message }`、字符串或 Error）中取出错误码与说明。 */
+export function parseCommandError(error: unknown): { code: string; message: string } {
+  if (typeof error === "string") {
+    return { code: "UNKNOWN", message: error };
+  }
+  if (error && typeof error === "object") {
+    const record = error as { code?: unknown; message?: unknown };
+    return {
+      code: typeof record.code === "string" && record.code ? record.code : "UNKNOWN",
+      message: typeof record.message === "string" ? record.message : "",
+    };
+  }
+  return { code: "UNKNOWN", message: "" };
+}
+
+export type FrameCommand = "extract" | "release" | "preview";
+
+const FRAMES_DESKTOP_REQUIRED = "逐帧模式需要在 Tauri 桌面端使用。";
+
+function withDetail(base: string, detail: string): string {
+  return detail ? `${base}：${detail}` : `${base}，请检查视频文件后重试。`;
+}
+
+/** 逐帧命令错误码 → 中文说明；Rust 说明本身是中文且带具体数值时直接沿用。 */
+export function readableFrameCommandError(command: FrameCommand, code: string, detail: string): string {
+  switch (code) {
+    case "DESKTOP_REQUIRED":
+      return FRAMES_DESKTOP_REQUIRED;
+    case "INVALID_TASK_ID":
+      return "抽帧任务编号无效或正在使用，请重新抽帧。";
+    case "TOO_MANY_FRAMES":
+      return detail || "片段超过 600 帧上限，请缩短截取范围或降低帧率。";
+    case "NO_FRAMES":
+      return "所选片段没有可用的画面帧，请调整截取范围后重试。";
+    case "CANCELLED":
+      return command === "preview" ? "单帧渲染已取消。" : "抽帧已取消。";
+    case "FFMPEG_FAILED":
+      return withDetail(command === "preview" ? "FFmpeg 单帧渲染失败" : "FFmpeg 抽帧失败", detail);
+    case "FFMPEG_UNAVAILABLE":
+      return "无法启动 FFmpeg，请确认已下载 sidecar 或设置 FFMPEG_BINARY。";
+    case "INVALID_FRAMES_DIR":
+      return "只能释放本次运行创建的抽帧目录。";
+    case "RELEASE_FAILED":
+      return detail || "无法删除抽帧目录。";
+    case "FRAME_OUT_OF_RANGE":
+      return "该帧超出当前片段的帧范围，请重新抽帧后再试。";
+    case "TIMEOUT":
+      return "单帧渲染超过 30 秒，已停止。";
+    case "FRAME_EDITS_STALE":
+      return "逐帧修改所基于的帧集已过期（源文件、截取范围、帧率或速度已变化），请重新抽帧。";
+    case "INVALID_FRAME_EDITS":
+      return detail || "逐帧修改无效，请检查跳过、定格与文字显示范围。";
+    case "ALL_FRAMES_SKIPPED":
+      return "至少需要保留 1 帧，不能跳过全部帧。";
+    case "TEMP_DIR_UNAVAILABLE":
+      return "无法创建或写入临时抽帧目录，请检查磁盘空间和权限。";
+    case "INPUT_NOT_FOUND":
+      return "找不到源视频文件，它可能已被移动或删除。";
+    case "TASK_FAILED":
+      return "后台任务异常结束，请重试。";
+    default:
+      if (detail) return detail;
+      if (command === "extract") return "抽帧失败，请检查视频文件后重试。";
+      if (command === "preview") return "单帧精确渲染失败，请稍后重试。";
+      return "无法释放抽帧目录。";
+  }
+}
+
+function toFrameCommandError(command: FrameCommand, error: unknown): DesktopCommandError {
+  if (error instanceof DesktopCommandError) return error;
+  const { code, message } = parseCommandError(error);
+  return new DesktopCommandError(code, readableFrameCommandError(command, code, message), message);
+}
+
+function requireFramesDesktop(): void {
+  if (!isDesktopRuntime()) {
+    throw new DesktopCommandError("DESKTOP_REQUIRED", FRAMES_DESKTOP_REQUIRED);
+  }
+}
+
+/**
+ * 抽取计划片段的全部画面帧（JPEG，文件序号 = 源顺序帧号）。每次调用必须使用新的 taskId
+ * （`[A-Za-z0-9_-]{1,64}`）；用 `cancelRender(taskId)` 取消。每次都返回新目录，旧帧集需自行 `releaseFrames`。
+ * 失败时以 DesktopCommandError 拒绝。
+ */
+export async function extractFrames(plan: RenderPlan, taskId: string): Promise<FrameSetResult> {
+  requireFramesDesktop();
+  try {
+    return await invoke<FrameSetResult>("extract_frames", { plan, taskId });
+  } catch (error) {
+    throw toFrameCommandError("extract", error);
+  }
+}
+
+/** 删除 extractFrames 返回的帧目录（目录已不存在时视为成功）。 */
+export async function releaseFrames(dir: string): Promise<void> {
+  requireFramesDesktop();
+  try {
+    await invoke("release_frames", { dir });
+  } catch (error) {
+    throw toFrameCommandError("release", error);
+  }
+}
+
+/** 以导出滤镜链（不含帧时序、倒放与 GIF 调色板）渲染源顺序第 frameIndex 帧，返回 PNG data URL。 */
+export async function renderFramePreview(plan: RenderPlan, frameIndex: number): Promise<string> {
+  requireFramesDesktop();
+  try {
+    return await invoke<string>("render_frame_preview", { plan, frameIndex });
+  } catch (error) {
+    throw toFrameCommandError("preview", error);
+  }
+}
+
+/** 订阅抽帧进度事件（所有任务；调用方按 taskId 过滤）。返回取消订阅函数。 */
+export async function onFramesProgress(
+  callback: (event: FramesProgress) => void,
+): Promise<() => void> {
+  requireFramesDesktop();
+  try {
+    return await listen<FramesProgress>("frames_progress", (event) => callback(event.payload));
+  } catch (error) {
+    throw toFrameCommandError("extract", error);
+  }
 }
 
 export async function listenForRenderEvents(

@@ -8,6 +8,7 @@
     "dev": "vite",
     "typecheck": "vue-tsc --noEmit",
     "build": "pnpm typecheck && vite build",
+    "test:unit": "node --test \"tests/**/*.test.ts\"",
     "preview": "vite preview",
     "prepare:sidecar": "node scripts/download-ffmpeg-sidecar.mjs",
     "tauri": "tauri",
