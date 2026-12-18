@@ -109,15 +109,16 @@ watch(isDrawerOpen, (open) => {
 
           <div class="asset-panel__actions">
             <template v-if="drawerTab === 'history'">
-              <UiIconButton
+              <!-- 原为带文字的“清空历史”按钮：清空全部历史不可撤销，保留文字标签，避免与关闭按钮/单条删除图标混淆 -->
+              <UiButton
                 v-if="historyList.length > 0"
-                :icon="Trash2"
-                label="清空历史"
                 size="sm"
                 variant="danger-ghost"
-                tooltip-placement="bottom"
+                :icon="Trash2"
                 @click="clearAllHistory"
-              />
+              >
+                清空历史
+              </UiButton>
             </template>
             <template v-else-if="drawerTab === 'templates'">
               <UiButton
@@ -140,7 +141,8 @@ watch(isDrawerOpen, (open) => {
           </div>
         </header>
 
-        <div class="asset-panel__body">
+        <!-- 按分栏重建滚动容器：原每个分栏各有独立的滚动区域，切换分栏后从顶部开始 -->
+        <div :key="drawerTab" class="asset-panel__body">
           <HistoryPanel v-if="drawerTab === 'history'" />
           <TemplatesPanel v-else-if="drawerTab === 'templates'" />
           <StickersPanel v-else-if="drawerTab === 'stickers'" />
