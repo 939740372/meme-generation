@@ -339,10 +339,10 @@ fn secs_to_ms(secs: f64) -> i64 {
     }
 }
 
-/// Frame-set signature: `v1:{len}:{mtime_ms}:{start_ms}:{end_ms}:{fps}:{speed}`.
-/// Everything that changes which source frames become frame `n` is included,
-/// so an export can reject edits made on another frame set (`FRAME_EDITS_STALE`).
-pub(crate) fn frame_signature(
+/// Source part of a frame-set signature:
+/// `v2:{len}:{mtime_ms}:{start_ms}:{end_ms}:{fps}:{speed}`. Everything that
+/// changes which source frames become frame `n` is included.
+pub(crate) fn frame_source_key(
     input_path: &str,
     start_secs: f64,
     end_secs: f64,
@@ -358,7 +358,7 @@ pub(crate) fn frame_signature(
         .map(|duration| duration.as_millis())
         .unwrap_or(0);
     Ok(format!(
-        "v1:{}:{}:{}:{}:{}:{}",
+        "v2:{}:{}:{}:{}:{}:{}",
         metadata.len(),
         mtime_ms,
         secs_to_ms(start_secs),
@@ -368,15 +368,23 @@ pub(crate) fn frame_signature(
     ))
 }
 
-/// `frame_signature` for the frame set a plan describes.
-pub(crate) fn plan_frame_signature(plan: &RenderPlan) -> Result<String, AppError> {
-    frame_signature(
+/// Frame-set signature: `{frame_source_key}:{frame_count}`. It binds the
+/// extracted frame count too, so an export can reject edits made on another
+/// frame set or sent with another frame count (`FRAME_EDITS_STALE`).
+pub(crate) fn signature_with_count(source_key: &str, frame_count: u32) -> String {
+    format!("{source_key}:{frame_count}")
+}
+
+/// Signature of the frame set a plan describes, with `frame_count` frames.
+pub(crate) fn plan_frame_signature(plan: &RenderPlan, frame_count: u32) -> Result<String, AppError> {
+    let key = frame_source_key(
         &plan.input_path,
         plan.start_secs,
         plan.end_secs,
         plan.fps,
         plan.video_filter.as_deref(),
-    )
+    )?;
+    Ok(signature_with_count(&key, frame_count))
 }
 
 fn sorted_unique_below(frames: &[u32], frame_count: u32) -> Vec<u32> {
@@ -581,8 +589,9 @@ pub(crate) fn normalize_frame_edits(edits: &FrameEdits) -> NormalizedFrameEdits 
 
 /// Validates `edits` against the plan they are exported with.
 ///
-/// Errors: `FRAME_EDITS_STALE` (signature differs from the plan's frame set,
-/// checked first so the UI can re-extract and recalibrate), `ALL_FRAMES_SKIPPED`
+/// Errors: `FRAME_EDITS_STALE` (signature differs from the plan's frame set
+/// with `frame_count` frames, checked first so the UI can re-extract and
+/// recalibrate), `ALL_FRAMES_SKIPPED`
 /// and `INVALID_FRAME_EDITS` (frame count outside 1..=600, index ≥ frame count,
 /// duplicate override/skip/hold frames, hold on a skipped frame, repeat outside
 /// 2..=60, unknown effect, override adjustments outside the global ranges, text
@@ -592,10 +601,10 @@ pub(crate) fn validate_frame_edits(
     plan: &RenderPlan,
     text_layers: &[&TextOverlay],
 ) -> Result<NormalizedFrameEdits, AppError> {
-    if edits.signature != plan_frame_signature(plan)? {
+    if edits.signature != plan_frame_signature(plan, edits.frame_count)? {
         return Err(app_error(
             "FRAME_EDITS_STALE",
-            "逐帧修改所基于的帧集已过期（源文件、截取范围、帧率或速度已变化），请重新抽帧。",
+            "逐帧修改所基于的帧集已过期（源文件、截取范围、帧率、速度或帧数已变化），请重新抽帧。",
         ));
     }
 
@@ -770,7 +779,7 @@ mod tests {
     fn edits_for(plan: &RenderPlan, frame_count: u32) -> FrameEdits {
         FrameEdits {
             frame_count,
-            signature: plan_frame_signature(plan).expect("signature"),
+            signature: plan_frame_signature(plan, frame_count).expect("signature"),
             ..Default::default()
         }
     }
@@ -1146,25 +1155,34 @@ mod tests {
     #[test]
     fn computes_frame_signature_from_file_and_timing() {
         let input = TempInput::new(1234);
-        let signature =
-            frame_signature(&input.path(), 1.0004, 3.5, 12, Some("fast2x")).expect("signature");
+        let key =
+            frame_source_key(&input.path(), 1.0004, 3.5, 12, Some("fast2x")).expect("signature");
+        let signature = signature_with_count(&key, 15);
         let parts: Vec<&str> = signature.split(':').collect();
-        assert_eq!(parts.len(), 7, "{signature}");
-        assert_eq!(parts[0], "v1");
+        assert_eq!(parts.len(), 8, "{signature}");
+        assert_eq!(parts[0], "v2");
         assert_eq!(parts[1], "1234");
         assert!(parts[2].parse::<u128>().expect("mtime") > 0);
-        assert_eq!(&parts[3..], ["1000", "3500", "12", "fast2x"]);
+        assert_eq!(&parts[3..], ["1000", "3500", "12", "fast2x", "15"]);
 
         // Reverse and colour presets do not change the frame set.
         let normal =
-            frame_signature(&input.path(), 1.0, 3.5, 12, Some("reverse")).expect("signature");
+            frame_source_key(&input.path(), 1.0, 3.5, 12, Some("reverse")).expect("signature");
         assert!(normal.ends_with(":1000:3500:12:normal"), "{normal}");
         assert_eq!(
             normal,
-            frame_signature(&input.path(), 1.0, 3.5, 12, None).expect("signature")
+            frame_source_key(&input.path(), 1.0, 3.5, 12, None).expect("signature")
         );
+        let plan = RenderPlan {
+            input_path: input.path(),
+            start_secs: 1.0,
+            end_secs: 3.5,
+            fps: 12,
+            ..Default::default()
+        };
+        assert_eq!(plan_frame_signature(&plan, 30).unwrap(), format!("{normal}:30"));
 
-        let missing = frame_signature("/path/not/exist.mp4", 0.0, 1.0, 10, None);
+        let missing = frame_source_key("/path/not/exist.mp4", 0.0, 1.0, 10, None);
         assert_eq!(missing.expect_err("missing input").code, "INPUT_NOT_FOUND");
     }
 
@@ -1209,6 +1227,16 @@ mod tests {
         };
         assert_eq!(
             error_code(validate_frame_edits(&stale, &plan, &[])),
+            "FRAME_EDITS_STALE"
+        );
+        // The signature binds the extracted frame count: sending another count
+        // (e.g. the estimate instead of the real count) is stale too.
+        let other_count = FrameEdits {
+            frame_count: 21,
+            ..base.clone()
+        };
+        assert_eq!(
+            error_code(validate_frame_edits(&other_count, &plan, &[])),
             "FRAME_EDITS_STALE"
         );
         // A different fps or speed preset is a different frame set.
@@ -1387,6 +1415,11 @@ mod tests {
             ),
         ];
         for (name, edits) in cases {
+            // Signed for its own frame count, so only the case's defect is wrong.
+            let edits = FrameEdits {
+                signature: plan_frame_signature(&plan, edits.frame_count).expect("signature"),
+                ..edits
+            };
             assert_eq!(
                 error_code(validate_frame_edits(&edits, &plan, &[])),
                 "INVALID_FRAME_EDITS",
@@ -1416,7 +1449,7 @@ mod tests {
                     repeat: 51,
                 }])
                 .collect(),
-            ..base.clone()
+            ..edits_for(&plan, 600)
         };
         assert_eq!(
             validate_frame_edits(&at_limit, &plan, &[])

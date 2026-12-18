@@ -562,7 +562,13 @@ pub(crate) fn run_extract_frames(
     if estimate > frame_edits::MAX_FRAME_COUNT {
         return Err(too_many_frames(estimate));
     }
-    let signature = frame_edits::plan_frame_signature(&plan)?;
+    let source_key = frame_edits::frame_source_key(
+        &plan.input_path,
+        plan.start_secs,
+        plan.end_secs,
+        plan.fps,
+        plan.video_filter.as_deref(),
+    )?;
 
     let dir = root.join(FRAMES_DIR).join(task_id);
     // Frames of an earlier extraction with the same id must not be counted.
@@ -624,6 +630,7 @@ pub(crate) fn run_extract_frames(
     if frame_count > frame_edits::MAX_FRAME_COUNT {
         return Err(too_many_frames(frame_count));
     }
+    let signature = frame_edits::signature_with_count(&source_key, frame_count);
     let first = fs::read(dir.join(frame_file_name(0))).map_err(temp_error)?;
     let (width, height) = jpeg_dimensions(&first)
         .ok_or_else(|| app_error("FFMPEG_FAILED", "无法读取抽帧图片的尺寸。"))?;

@@ -4538,7 +4538,7 @@ mod tests {
             text_layers: Some(vec![ranged(quote_text(), 2, 4)]),
             ..small_plan("output.gif")
         };
-        let signature = frame_edits::plan_frame_signature(&plan).expect("signature");
+        let signature = frame_edits::plan_frame_signature(&plan, 20).expect("signature");
         let valid = RenderPlan {
             frame_edits: Some(FrameEdits {
                 frame_count: 20,

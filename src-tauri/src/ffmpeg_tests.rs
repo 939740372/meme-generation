@@ -248,7 +248,7 @@ impl Clip {
 fn frame_set(plan: &RenderPlan, frame_count: u32) -> FrameEdits {
     FrameEdits {
         frame_count,
-        signature: frame_edits::plan_frame_signature(plan).unwrap(),
+        signature: frame_edits::plan_frame_signature(plan, frame_count).unwrap(),
         ..Default::default()
     }
 }
@@ -1168,7 +1168,7 @@ fn extracts_previews_and_exports_with_ffmpeg() {
     let report = |progress: f32, _: &str| reports.lock().unwrap().push(progress);
     let set = frames::run_extract_frames(&state, plan.clone(), "frames-it", &root, &report).unwrap();
     assert_eq!((set.frame_count, set.width, set.height), (20, 64, 36));
-    assert_eq!(set.signature, frame_edits::plan_frame_signature(&plan).unwrap());
+    assert_eq!(set.signature, frame_edits::plan_frame_signature(&plan, 20).unwrap());
     assert_eq!(set.frames[7].source_ms, 700);
     assert!(set.frames.iter().enumerate().all(|(k, frame)| frame.index as usize == k));
     assert_eq!(reports.lock().unwrap().last(), Some(&100.0));
