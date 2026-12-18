@@ -6,7 +6,9 @@
 //! (render_frame_preview) — or run graphs built by the export's own functions.
 //! The input is a luma-coded clip: 64×36 at 20 fps for 2 s, where source frame
 //! `i` is flat with luma `20 + 5i`, so one pixel per output frame tells which
-//! frame it shows. Without FFmpeg every test prints a note and passes.
+//! frame it shows. Without FFmpeg (or a system font where text is drawn) the
+//! tests fail, unless `MEME_SKIP_FFMPEG_TESTS=1` is set: then they print a note
+//! and pass.
 
 use std::{
     env, fs,
@@ -42,7 +44,17 @@ const LUMA_CLIP: &str = "color=c=black:s=64x36:r=20:d=2,format=yuv420p,geq=lum='
 // ---------------------------------------------------------------------------
 // FFmpeg helpers
 
-/// Whether the FFmpeg and FFprobe the app would use can run.
+/// A sidecar test cannot run: it fails, unless `MEME_SKIP_FFMPEG_TESTS=1`
+/// lets it pass with a note.
+fn skip(reason: &str) {
+    assert!(
+        env::var("MEME_SKIP_FFMPEG_TESTS").as_deref() == Ok("1"),
+        "{reason} (set MEME_SKIP_FFMPEG_TESTS=1 to skip the FFmpeg tests)"
+    );
+    eprintln!("skipped: {reason}");
+}
+
+/// Whether the FFmpeg and FFprobe the app would use can run (see `skip`).
 fn ffmpeg_available() -> bool {
     let runs = |name: &str| {
         new_hidden_command(resolve_binary(name))
@@ -50,13 +62,11 @@ fn ffmpeg_available() -> bool {
             .output()
             .is_ok_and(|output| output.status.success())
     };
-    let available = runs("ffmpeg") && runs("ffprobe");
-    if !available {
-        eprintln!(
-            "skipped: FFmpeg not found (add the sidecar to src-tauri/binaries or set FFMPEG_BINARY and FFPROBE_BINARY)"
-        );
+    if runs("ffmpeg") && runs("ffprobe") {
+        return true;
     }
-    available
+    skip("FFmpeg not found (add the sidecar to src-tauri/binaries or set FFMPEG_BINARY and FFPROBE_BINARY)");
+    false
 }
 
 fn path_str(path: &Path) -> &str {
@@ -863,7 +873,7 @@ fn escaped_drawtext_renders_like_textfile() {
         return;
     }
     let Some(font) = detect_system_font() else {
-        eprintln!("skipped: no system font for drawtext");
+        skip("no system font for drawtext");
         return;
     };
     let clip = Clip::new("escape");
@@ -1042,10 +1052,13 @@ fn cancelled_export_leaves_no_output_or_graph_file() {
             }
         }
     });
-    assert!(matches!(events.last(), Some(RenderEvent::Cancelled(_))), "{events:?}");
+    let Some(RenderEvent::Cancelled(cancelled)) = events.last() else {
+        panic!("export was not cancelled: {events:?}");
+    };
     assert!(!output.exists(), "partial output removed");
     assert_eq!(clip.graph_files(), 0, "graph file removed");
-    assert_eq!(cancel_task(&clip.state, "render-0").unwrap_err().code, "TASK_NOT_FOUND");
+    // The task is over: cancelling it again finds nothing.
+    assert_eq!(cancel_task(&clip.state, &cancelled.task_id).unwrap_err().code, "TASK_NOT_FOUND");
 }
 
 #[test]
