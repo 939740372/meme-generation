@@ -100,6 +100,7 @@ fn create_instance_root_in(instances: &Path) -> io::Result<Instance> {
     match lock.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => {
+            drop(lock);
             let _ = fs::remove_dir_all(&root);
             return Err(io::Error::new(io::ErrorKind::WouldBlock, "instance lock is already held"));
         }
