@@ -885,7 +885,9 @@ fn map_video_filter(key: &str) -> Option<&'static str> {
     }
 }
 
-fn build_image_adjustments_filter(adj: &ImageAdjustments) -> Option<String> {
+/// Filters for one set of image adjustments, in graph order
+/// (eq, hue, unsharp, gblur, vignette). Neutral values produce no filter.
+fn image_adjustment_parts(adj: &ImageAdjustments) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
 
     let brightness = adj.brightness.unwrap_or(0);
@@ -933,6 +935,13 @@ fn build_image_adjustments_filter(adj: &ImageAdjustments) -> Option<String> {
         parts.push("vignette=PI/4".to_string());
     }
 
+    parts
+}
+
+/// All adjustment filters as one comma-joined chain, or `None` when neutral.
+#[cfg(test)]
+fn build_image_adjustments_filter(adj: &ImageAdjustments) -> Option<String> {
+    let parts = image_adjustment_parts(adj);
     if parts.is_empty() {
         None
     } else {
@@ -990,7 +999,168 @@ fn scale_image_overlay(image: &ImageOverlay, crop_x: u32, crop_y: u32, scale_fac
     }
 }
 
+/// Shared prefix of every graph fed from the plan's video stream (crop, scale,
+/// fps, video preset). Frame extraction uses the same chain so that extracted
+/// file `n` is the frame every timeline filter sees as `n`.
+fn base_chain(plan: &RenderPlan) -> String {
+    let mut chain = String::new();
+    if let Some(crop) = &plan.crop {
+        chain.push_str(&format!("crop={}:{}:{}:{},", crop.width, crop.height, crop.x, crop.y));
+    }
+    let scale_h = if plan.is_mp4() || plan.is_avif() { -2 } else { -1 };
+    chain.push_str(&format!("scale={}:{}:flags=lanczos", plan.output_width, scale_h));
+    chain.push_str(&format!(",fps={}", plan.fps));
+    if let Some(filter_key) = &plan.video_filter {
+        if let Some(expr) = map_video_filter(filter_key) {
+            chain.push_str(&format!(",{}", expr));
+        }
+    }
+    chain
+}
+
+/// Placement of a drawtext layer.
+#[derive(Debug, Clone, Copy)]
+enum DtAnchor {
+    /// Top-left corner at output pixel coordinates (drawn on the main stream).
+    At(u32, u32),
+    /// Centered inside a transparent pad (advanced text).
+    Centered,
+}
+
+/// `drawtext=…` (no leading comma, no labels) drawing `content` with the style
+/// of `style`. `enable` must only be used for `DtAnchor::At`: inside a pad the
+/// frame counter is the pad's own, so pads carry `enable` on their overlay.
+fn drawtext_filter(
+    style: &TextOverlay,
+    content: &str,
+    fontfile: Option<&str>,
+    anchor: DtAnchor,
+    enable: Option<&str>,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(fontfile) = fontfile {
+        parts.push(format!("fontfile='{}'", escape_drawtext(fontfile)));
+    }
+    parts.push(format!("text='{}'", escape_drawtext(content)));
+    parts.push(format!("fontcolor={}", color_for_filter(&style.color)));
+    parts.push(format!("fontsize={}", style.size));
+    match anchor {
+        DtAnchor::At(x, y) => {
+            parts.push(format!("x={}", x));
+            parts.push(format!("y={}", y));
+        }
+        DtAnchor::Centered => {
+            parts.push("x=(w-text_w)/2".to_string());
+            parts.push("y=(h-text_h)/2".to_string());
+        }
+    }
+
+    let stroke_w = style.stroke_width.unwrap_or(0);
+    if stroke_w > 0 {
+        let stroke_c = style.stroke_color.as_deref().unwrap_or("#000000");
+        parts.push(format!("borderw={}", stroke_w));
+        parts.push(format!("bordercolor={}", color_for_filter(stroke_c)));
+    }
+
+    if style.use_box.unwrap_or(false) {
+        let box_c = style.box_color.as_deref().unwrap_or("#000000");
+        let box_op = style.box_opacity.unwrap_or(0.60);
+        parts.push(format!(
+            "box=1:boxcolor={}@{:.2}:boxborderw=8",
+            color_for_filter(box_c),
+            box_op
+        ));
+    } else {
+        parts.push("box=0".to_string());
+    }
+
+    if let Some(offset) = style.shadow_offset {
+        if offset > 0 {
+            let shadow_c = style.shadow_color.as_deref().unwrap_or("#000000");
+            parts.push(format!(
+                "shadowx={}:shadowy={}:shadowcolor={}",
+                offset,
+                offset,
+                color_for_filter(shadow_c)
+            ));
+        }
+    }
+
+    if let Some(enable) = enable {
+        parts.push(format!("enable={}", enable));
+    }
+
+    format!("drawtext={}", parts.join(":"))
+}
+
+/// Rough rendered width of a text layer in output pixels.
+fn estimate_text_width(text: &TextOverlay) -> u32 {
+    (text.text.chars().map(|c| if c.is_ascii() { 0.6 } else { 1.0 }).sum::<f64>() * text.size as f64).round() as u32
+}
+
+/// Transparent pad source with centered text, optional shear and rotation.
+/// `rotation` is the already formatted angle in degrees.
+fn text_pad_chain(
+    style: &TextOverlay,
+    content: &str,
+    fontfile: Option<&str>,
+    pad_w: u32,
+    pad_h: u32,
+    duration: f64,
+    rotation: Option<String>,
+) -> String {
+    let mut chain = format!(
+        "color=c=black@0.0:s={}x{}:d={:.2},format=rgba,{}",
+        pad_w,
+        pad_h,
+        duration,
+        drawtext_filter(style, content, fontfile, DtAnchor::Centered, None)
+    );
+    if style.is_italic.unwrap_or(false) {
+        chain.push_str(",shear=shx=-0.22:c=none");
+    }
+    if let Some(angle) = rotation {
+        chain.push_str(&format!(
+            ",rotate={}*PI/180:c=none:ow=rotw({}*PI/180):oh=roth({}*PI/180)",
+            angle, angle, angle
+        ));
+    }
+    chain
+}
+
+/// Overlays a text pad centered at (`cx`, `cy`) on `main`.
+fn pad_overlay(main: &str, pad: &str, cx: f64, cy: f64, enable: Option<&str>, output: &str) -> String {
+    let mut filter = format!("{}{}overlay={:.0}-w/2:{:.0}-h/2:eof_action=pass", main, pad, cx, cy);
+    if let Some(enable) = enable {
+        filter.push_str(&format!(":enable={}", enable));
+    }
+    filter.push_str(output);
+    filter
+}
+
+fn gif_dither(quality: Option<&str>) -> &'static str {
+    match quality {
+        Some("low") => "bayer:bayer_scale=3",
+        Some("high") => "sierra2_4a",
+        Some("none") => "none",
+        _ => "sierra2_4a",
+    }
+}
+
+/// GIF palette tail, to be appended to the label of the composed stream.
+fn gif_palette_tail(plan: &RenderPlan) -> String {
+    format!(
+        "split[gif][palette];[palette]palettegen=stats_mode=diff[p];[gif][p]paletteuse=dither={}[vout]",
+        gif_dither(plan.quality.as_deref())
+    )
+}
+
 fn build_filter_graph(plan: &RenderPlan) -> String {
+    build_filter_graph_with_font(plan, detect_system_font().as_deref())
+}
+
+/// `build_filter_graph` with an explicit font so graph strings are deterministic in tests.
+fn build_filter_graph_with_font(plan: &RenderPlan, fontfile: Option<&str>) -> String {
     let crop_x = plan.crop.as_ref().map(|c| c.x).unwrap_or(0);
     let crop_y = plan.crop.as_ref().map(|c| c.y).unwrap_or(0);
     let base_width = plan
@@ -1013,153 +1183,46 @@ fn build_filter_graph(plan: &RenderPlan) -> String {
         .map(|img| scale_image_overlay(img, crop_x, crop_y, scale_factor));
     let has_advanced = active_layers.iter().any(|l| l.has_advanced_transform());
 
+    let mut source = base_chain(plan);
+    if let Some(adj) = &plan.image_adjustments {
+        for part in image_adjustment_parts(adj) {
+            source.push(',');
+            source.push_str(&part);
+        }
+    }
+
     if !has_advanced {
-        let mut source = String::new();
-        if let Some(crop) = &plan.crop {
-            source.push_str(&format!("crop={}:{}:{}:{},", crop.width, crop.height, crop.x, crop.y));
-        }
-        let scale_h = if plan.is_mp4() || plan.is_avif() { -2 } else { -1 };
-        source.push_str(&format!(
-            "scale={}:{}:flags=lanczos",
-            plan.output_width, scale_h
-        ));
-        source.push_str(&format!(",fps={}", plan.fps));
-
-        if let Some(filter_key) = &plan.video_filter {
-            if let Some(expr) = map_video_filter(filter_key) {
-                source.push_str(&format!(",{}", expr));
-            }
-        }
-        if let Some(adj) = &plan.image_adjustments {
-            if let Some(adj_expr) = build_image_adjustments_filter(adj) {
-                source.push_str(&format!(",{}", adj_expr));
-            }
-        }
-
-        let fontfile_opt = detect_system_font();
         for text in &active_layers {
-            let mut drawtext_parts = Vec::new();
-            if let Some(fontfile) = &fontfile_opt {
-                drawtext_parts.push(format!("fontfile='{}'", escape_drawtext(fontfile)));
-            }
-            drawtext_parts.push(format!("text='{}'", escape_drawtext(&text.text)));
-            drawtext_parts.push(format!("fontcolor={}", color_for_filter(&text.color)));
-            drawtext_parts.push(format!("fontsize={}", text.size));
-            drawtext_parts.push(format!("x={}", text.x));
-            drawtext_parts.push(format!("y={}", text.y));
-
-            let stroke_w = text.stroke_width.unwrap_or(0);
-            if stroke_w > 0 {
-                let stroke_c = text.stroke_color.as_deref().unwrap_or("#000000");
-                drawtext_parts.push(format!("borderw={}", stroke_w));
-                drawtext_parts.push(format!("bordercolor={}", color_for_filter(stroke_c)));
-            }
-
-            if text.use_box.unwrap_or(false) {
-                let box_c = text.box_color.as_deref().unwrap_or("#000000");
-                let box_op = text.box_opacity.unwrap_or(0.60);
-                drawtext_parts.push(format!(
-                    "box=1:boxcolor={}@{:.2}:boxborderw=8",
-                    color_for_filter(box_c),
-                    box_op
-                ));
-            } else {
-                drawtext_parts.push("box=0".to_string());
-            }
-
-            if let Some(offset) = text.shadow_offset {
-                if offset > 0 {
-                    let shadow_c = text.shadow_color.as_deref().unwrap_or("#000000");
-                    drawtext_parts.push(format!(
-                        "shadowx={}:shadowy={}:shadowcolor={}",
-                        offset,
-                        offset,
-                        color_for_filter(shadow_c)
-                    ));
-                }
-            }
-
-            source.push_str(&format!(",drawtext={}", drawtext_parts.join(":")));
-        }
-
-        if plan.is_webp() {
-            if let Some(image) = &scaled_image_overlay {
-                format!(
-                    "[0:v]{}[base];[1:v]scale={}:{}:flags=lanczos[sticker];[base][sticker]overlay={}:{}:eof_action=pass[vout]",
-                    source, image.width, -1, image.x, image.y
-                )
-            } else {
-                format!("[0:v]{}[vout]", source)
-            }
-        } else if plan.is_avif() {
-            if let Some(image) = &scaled_image_overlay {
-                format!(
-                    "[0:v]{}[base];[1:v]scale={}:{}:flags=lanczos[sticker];[base][sticker]overlay={}:{}:eof_action=pass,format=yuv420p[vout]",
-                    source, image.width, -1, image.x, image.y
-                )
-            } else {
-                format!("[0:v]{},format=yuv420p[vout]", source)
-            }
-        } else if plan.is_mp4() {
-            if let Some(image) = &scaled_image_overlay {
-                format!(
-                    "[0:v]{}[base];[1:v]scale={}:{}:flags=lanczos[sticker];[base][sticker]overlay={}:{}:eof_action=pass,format=yuv420p[vout]",
-                    source, image.width, -1, image.x, image.y
-                )
-            } else {
-                format!("[0:v]{},format=yuv420p[vout]", source)
-            }
-        } else {
-            let mut graph = format!("[0:v]{}[base]", source);
-            let final_label = if let Some(image) = &scaled_image_overlay {
-                graph.push_str(&format!(
-                    ";[1:v]scale={}:{}:flags=lanczos[sticker];[base][sticker]overlay={}:{}:eof_action=pass[composed]",
-                    image.width, -1, image.x, image.y
-                ));
-                "[composed]"
-            } else {
-                "[base]"
-            };
-            let dither = match plan.quality.as_deref() {
-                Some("low") => "bayer:bayer_scale=3",
-                Some("high") => "sierra2_4a",
-                Some("none") => "none",
-                _ => "sierra2_4a",
-            };
-            graph.push_str(&format!(
-                ";{}split[gif][palette];[palette]palettegen=stats_mode=diff[p];[gif][p]paletteuse=dither={}[vout]",
-                final_label, dither
+            source.push(',');
+            source.push_str(&drawtext_filter(
+                text,
+                &text.text,
+                fontfile,
+                DtAnchor::At(text.x, text.y),
+                None,
             ));
-            graph
         }
+
+        let mut graph = format!("[0:v]{}", source);
+        if let Some(image) = &scaled_image_overlay {
+            graph.push_str(&format!(
+                "[base];[1:v]scale={}:{}:flags=lanczos[sticker];[base][sticker]overlay={}:{}:eof_action=pass",
+                image.width, -1, image.x, image.y
+            ));
+        }
+        if plan.is_webp() {
+            graph.push_str("[vout]");
+        } else if plan.is_avif() || plan.is_mp4() {
+            graph.push_str(",format=yuv420p[vout]");
+        } else {
+            let label = if scaled_image_overlay.is_some() { "[composed]" } else { "[base]" };
+            graph.push_str(&format!("{};{}{}", label, label, gif_palette_tail(plan)));
+        }
+        graph
     } else {
         // Advanced text pipeline (rotation, shear, arc curvature)
-        let mut graph_parts: Vec<String> = Vec::new();
-        let mut base_source = String::new();
-        if let Some(crop) = &plan.crop {
-            base_source.push_str(&format!("crop={}:{}:{}:{},", crop.width, crop.height, crop.x, crop.y));
-        }
-        let scale_h = if plan.is_mp4() || plan.is_avif() { -2 } else { -1 };
-        base_source.push_str(&format!(
-            "scale={}:{}:flags=lanczos",
-            plan.output_width, scale_h
-        ));
-        base_source.push_str(&format!(",fps={}", plan.fps));
-
-        if let Some(filter_key) = &plan.video_filter {
-            if let Some(expr) = map_video_filter(filter_key) {
-                base_source.push_str(&format!(",{}", expr));
-            }
-        }
-        if let Some(adj) = &plan.image_adjustments {
-            if let Some(adj_expr) = build_image_adjustments_filter(adj) {
-                base_source.push_str(&format!(",{}", adj_expr));
-            }
-        }
-
-        graph_parts.push(format!("[0:v]{}[v0]", base_source));
+        let mut graph_parts: Vec<String> = vec![format!("[0:v]{}[v0]", source)];
         let mut current_stream = "[v0]".to_string();
-        let fontfile_opt = detect_system_font();
         let base_duration = (plan.end_secs - plan.start_secs).max(0.1);
         let duration = if plan
             .video_filter
@@ -1173,296 +1236,78 @@ fn build_filter_graph(plan: &RenderPlan) -> String {
         };
 
         for (layer_idx, text) in active_layers.iter().enumerate() {
+            let layer_no = layer_idx + 1;
             if !text.has_advanced_transform() {
-                let next_stream = format!("[v_{}]", layer_idx + 1);
-                let mut drawtext_parts = Vec::new();
-                if let Some(fontfile) = &fontfile_opt {
-                    drawtext_parts.push(format!("fontfile='{}'", escape_drawtext(fontfile)));
-                }
-                drawtext_parts.push(format!("text='{}'", escape_drawtext(&text.text)));
-                drawtext_parts.push(format!("fontcolor={}", color_for_filter(&text.color)));
-                drawtext_parts.push(format!("fontsize={}", text.size));
-                drawtext_parts.push(format!("x={}", text.x));
-                drawtext_parts.push(format!("y={}", text.y));
-
-                let stroke_w = text.stroke_width.unwrap_or(0);
-                if stroke_w > 0 {
-                    let stroke_c = text.stroke_color.as_deref().unwrap_or("#000000");
-                    drawtext_parts.push(format!("borderw={}", stroke_w));
-                    drawtext_parts.push(format!("bordercolor={}", color_for_filter(stroke_c)));
-                }
-
-                if text.use_box.unwrap_or(false) {
-                    let box_c = text.box_color.as_deref().unwrap_or("#000000");
-                    let box_op = text.box_opacity.unwrap_or(0.60);
-                    drawtext_parts.push(format!(
-                        "box=1:boxcolor={}@{:.2}:boxborderw=8",
-                        color_for_filter(box_c),
-                        box_op
-                    ));
-                } else {
-                    drawtext_parts.push("box=0".to_string());
-                }
-
-                if let Some(offset) = text.shadow_offset {
-                    if offset > 0 {
-                        let shadow_c = text.shadow_color.as_deref().unwrap_or("#000000");
-                        drawtext_parts.push(format!(
-                            "shadowx={}:shadowy={}:shadowcolor={}",
-                            offset,
-                            offset,
-                            color_for_filter(shadow_c)
-                        ));
-                    }
-                }
-
+                let next_stream = format!("[v_{}]", layer_no);
                 graph_parts.push(format!(
-                    "{}drawtext={}{}",
+                    "{}{}{}",
                     current_stream,
-                    drawtext_parts.join(":"),
+                    drawtext_filter(text, &text.text, fontfile, DtAnchor::At(text.x, text.y), None),
                     next_stream
                 ));
                 current_stream = next_stream;
-            } else if text.arc_radius.unwrap_or(0) == 0 {
-                // Rotated and/or sheared single layer
-                let est_w = (text.text.chars().map(|c| if c.is_ascii() { 0.6 } else { 1.0 }).sum::<f64>() * text.size as f64).round() as u32;
+            } else if text.arc_radius.unwrap_or(0) == 0 || text.text.chars().count() <= 1 {
+                // Rotated and/or sheared layer (an arc of a single character is just rotated)
+                let est_w = estimate_text_width(text);
                 let est_h = text.size;
                 let pad_w = ((est_w * 2 + 120).max(200) + 1) & !1;
                 let pad_h = ((est_h * 3 + 120).max(120) + 1) & !1;
-
-                let mut drawtext_parts = Vec::new();
-                if let Some(fontfile) = &fontfile_opt {
-                    drawtext_parts.push(format!("fontfile='{}'", escape_drawtext(fontfile)));
-                }
-                drawtext_parts.push(format!("text='{}'", escape_drawtext(&text.text)));
-                drawtext_parts.push(format!("fontcolor={}", color_for_filter(&text.color)));
-                drawtext_parts.push(format!("fontsize={}", text.size));
-                drawtext_parts.push("x=(w-text_w)/2".to_string());
-                drawtext_parts.push("y=(h-text_h)/2".to_string());
-
-                let stroke_w = text.stroke_width.unwrap_or(0);
-                if stroke_w > 0 {
-                    let stroke_c = text.stroke_color.as_deref().unwrap_or("#000000");
-                    drawtext_parts.push(format!("borderw={}", stroke_w));
-                    drawtext_parts.push(format!("bordercolor={}", color_for_filter(stroke_c)));
-                }
-
-                if text.use_box.unwrap_or(false) {
-                    let box_c = text.box_color.as_deref().unwrap_or("#000000");
-                    let box_op = text.box_opacity.unwrap_or(0.60);
-                    drawtext_parts.push(format!(
-                        "box=1:boxcolor={}@{:.2}:boxborderw=8",
-                        color_for_filter(box_c),
-                        box_op
-                    ));
-                } else {
-                    drawtext_parts.push("box=0".to_string());
-                }
-
-                if let Some(offset) = text.shadow_offset {
-                    if offset > 0 {
-                        let shadow_c = text.shadow_color.as_deref().unwrap_or("#000000");
-                        drawtext_parts.push(format!(
-                            "shadowx={}:shadowy={}:shadowcolor={}",
-                            offset,
-                            offset,
-                            color_for_filter(shadow_c)
-                        ));
-                    }
-                }
-
-                let mut pad_chain = format!(
-                    "color=c=black@0.0:s={}x{}:d={:.2},format=rgba,drawtext={}",
-                    pad_w, pad_h, duration, drawtext_parts.join(":")
-                );
-
-                if text.is_italic.unwrap_or(false) {
-                    pad_chain.push_str(",shear=shx=-0.22:c=none");
-                }
-
                 let rot = text.rotation.unwrap_or(0);
-                if rot != 0 {
-                    pad_chain.push_str(&format!(
-                        ",rotate={}*PI/180:c=none:ow=rotw({}*PI/180):oh=roth({}*PI/180)",
-                        rot, rot, rot
-                    ));
-                }
-
-                let pad_label = format!("[t_{}]", layer_idx + 1);
-                let next_stream = format!("[v_{}]", layer_idx + 1);
+                let pad_chain = text_pad_chain(
+                    text,
+                    &text.text,
+                    fontfile,
+                    pad_w,
+                    pad_h,
+                    duration,
+                    (rot != 0).then(|| rot.to_string()),
+                );
+                let pad_label = format!("[t_{}]", layer_no);
+                let next_stream = format!("[v_{}]", layer_no);
                 graph_parts.push(format!("{}{}", pad_chain, pad_label));
-
                 let cx = text.x as f64 + est_w as f64 / 2.0;
                 let cy = text.y as f64 + est_h as f64 / 2.0;
-                graph_parts.push(format!(
-                    "{}{}overlay={:.0}-w/2:{:.0}-h/2:eof_action=pass{}",
-                    current_stream, pad_label, cx, cy, next_stream
-                ));
+                graph_parts.push(pad_overlay(&current_stream, &pad_label, cx, cy, None, &next_stream));
                 current_stream = next_stream;
             } else {
-                // Arc curvature layer
+                // Arc curvature layer: one rotated pad per visible character
                 let arc = text.arc_radius.unwrap_or(0);
                 let chars: Vec<char> = text.text.chars().collect();
                 let n = chars.len();
-                let est_w = (text.text.chars().map(|c| if c.is_ascii() { 0.6 } else { 1.0 }).sum::<f64>() * text.size as f64).round() as u32;
+                let est_w = estimate_text_width(text);
                 let est_h = text.size;
                 let cx_base = text.x as f64 + est_w as f64 / 2.0;
                 let cy_base = text.y as f64 + est_h as f64 / 2.0;
+                let char_pad_size = ((text.size * 2 + 40).max(64) + 1) & !1;
+                let max_angle_span = 70.0 * (arc as f64 / 100.0);
+                let arc_amplitude = (arc as f64 / 100.0) * 0.22 * est_w as f64;
 
-                if n <= 1 {
-                    // Single char: render rotated
-                    let pad_w = ((est_w * 2 + 120).max(200) + 1) & !1;
-                    let pad_h = ((est_h * 3 + 120).max(120) + 1) & !1;
-
-                    let mut drawtext_parts = Vec::new();
-                    if let Some(fontfile) = &fontfile_opt {
-                        drawtext_parts.push(format!("fontfile='{}'", escape_drawtext(fontfile)));
+                for (char_idx, &ch) in chars.iter().enumerate() {
+                    if ch.is_whitespace() {
+                        continue;
                     }
-                    drawtext_parts.push(format!("text='{}'", escape_drawtext(&text.text)));
-                    drawtext_parts.push(format!("fontcolor={}", color_for_filter(&text.color)));
-                    drawtext_parts.push(format!("fontsize={}", text.size));
-                    drawtext_parts.push("x=(w-text_w)/2".to_string());
-                    drawtext_parts.push("y=(h-text_h)/2".to_string());
+                    let t_k = (char_idx as f64 - (n - 1) as f64 / 2.0) / ((n - 1) as f64 / 2.0);
+                    let delta_theta = t_k * (max_angle_span / 2.0);
+                    let total_rot = text.rotation.unwrap_or(0) as f64 + delta_theta;
+                    let delta_x = t_k * (est_w as f64 / 2.0) * (delta_theta * std::f64::consts::PI / 180.0).cos();
+                    let delta_y = arc_amplitude * t_k * t_k;
+                    let char_cx = cx_base + delta_x;
+                    let char_cy = cy_base + delta_y;
 
-                    let stroke_w = text.stroke_width.unwrap_or(0);
-                    if stroke_w > 0 {
-                        let stroke_c = text.stroke_color.as_deref().unwrap_or("#000000");
-                        drawtext_parts.push(format!("borderw={}", stroke_w));
-                        drawtext_parts.push(format!("bordercolor={}", color_for_filter(stroke_c)));
-                    }
-
-                    if text.use_box.unwrap_or(false) {
-                        let box_c = text.box_color.as_deref().unwrap_or("#000000");
-                        let box_op = text.box_opacity.unwrap_or(0.60);
-                        drawtext_parts.push(format!(
-                            "box=1:boxcolor={}@{:.2}:boxborderw=8",
-                            color_for_filter(box_c),
-                            box_op
-                        ));
-                    } else {
-                        drawtext_parts.push("box=0".to_string());
-                    }
-
-                    if let Some(offset) = text.shadow_offset {
-                        if offset > 0 {
-                            let shadow_c = text.shadow_color.as_deref().unwrap_or("#000000");
-                            drawtext_parts.push(format!(
-                                "shadowx={}:shadowy={}:shadowcolor={}",
-                                offset,
-                                offset,
-                                color_for_filter(shadow_c)
-                            ));
-                        }
-                    }
-
-                    let mut pad_chain = format!(
-                        "color=c=black@0.0:s={}x{}:d={:.2},format=rgba,drawtext={}",
-                        pad_w, pad_h, duration, drawtext_parts.join(":")
+                    let pad_chain = text_pad_chain(
+                        text,
+                        &ch.to_string(),
+                        fontfile,
+                        char_pad_size,
+                        char_pad_size,
+                        duration,
+                        (total_rot.abs() > 0.1).then(|| format!("{:.1}", total_rot)),
                     );
-
-                    if text.is_italic.unwrap_or(false) {
-                        pad_chain.push_str(",shear=shx=-0.22:c=none");
-                    }
-
-                    let rot = text.rotation.unwrap_or(0);
-                    if rot != 0 {
-                        pad_chain.push_str(&format!(
-                            ",rotate={}*PI/180:c=none:ow=rotw({}*PI/180):oh=roth({}*PI/180)",
-                            rot, rot, rot
-                        ));
-                    }
-
-                    let pad_label = format!("[t_{}]", layer_idx + 1);
-                    let next_stream = format!("[v_{}]", layer_idx + 1);
+                    let pad_label = format!("[tc_{}_{}]", layer_no, char_idx);
+                    let next_stream = format!("[v_{}_{}]", layer_no, char_idx);
                     graph_parts.push(format!("{}{}", pad_chain, pad_label));
-                    graph_parts.push(format!(
-                        "{}{}overlay={:.0}-w/2:{:.0}-h/2:eof_action=pass{}",
-                        current_stream, pad_label, cx_base, cy_base, next_stream
-                    ));
+                    graph_parts.push(pad_overlay(&current_stream, &pad_label, char_cx, char_cy, None, &next_stream));
                     current_stream = next_stream;
-                } else {
-                    let char_pad_size = ((text.size * 2 + 40).max(64) + 1) & !1;
-                    let max_angle_span = 70.0 * (arc as f64 / 100.0);
-                    let arc_amplitude = (arc as f64 / 100.0) * 0.22 * est_w as f64;
-
-                    for (char_idx, &ch) in chars.iter().enumerate() {
-                        if ch.is_whitespace() {
-                            continue;
-                        }
-                        let t_k = (char_idx as f64 - (n - 1) as f64 / 2.0) / ((n - 1) as f64 / 2.0);
-                        let delta_theta = t_k * (max_angle_span / 2.0);
-                        let total_rot = text.rotation.unwrap_or(0) as f64 + delta_theta;
-                        let delta_x = t_k * (est_w as f64 / 2.0) * (delta_theta * std::f64::consts::PI / 180.0).cos();
-                        let delta_y = arc_amplitude * t_k * t_k;
-                        let char_cx = cx_base + delta_x;
-                        let char_cy = cy_base + delta_y;
-
-                        let mut drawtext_parts = Vec::new();
-                        if let Some(fontfile) = &fontfile_opt {
-                            drawtext_parts.push(format!("fontfile='{}'", escape_drawtext(fontfile)));
-                        }
-                        drawtext_parts.push(format!("text='{}'", escape_drawtext(&ch.to_string())));
-                        drawtext_parts.push(format!("fontcolor={}", color_for_filter(&text.color)));
-                        drawtext_parts.push(format!("fontsize={}", text.size));
-                        drawtext_parts.push("x=(w-text_w)/2".to_string());
-                        drawtext_parts.push("y=(h-text_h)/2".to_string());
-
-                        let stroke_w = text.stroke_width.unwrap_or(0);
-                        if stroke_w > 0 {
-                            let stroke_c = text.stroke_color.as_deref().unwrap_or("#000000");
-                            drawtext_parts.push(format!("borderw={}", stroke_w));
-                            drawtext_parts.push(format!("bordercolor={}", color_for_filter(stroke_c)));
-                        }
-
-                        if text.use_box.unwrap_or(false) {
-                            let box_c = text.box_color.as_deref().unwrap_or("#000000");
-                            let box_op = text.box_opacity.unwrap_or(0.60);
-                            drawtext_parts.push(format!(
-                                "box=1:boxcolor={}@{:.2}:boxborderw=8",
-                                color_for_filter(box_c),
-                                box_op
-                            ));
-                        } else {
-                            drawtext_parts.push("box=0".to_string());
-                        }
-
-                        if let Some(offset) = text.shadow_offset {
-                            if offset > 0 {
-                                let shadow_c = text.shadow_color.as_deref().unwrap_or("#000000");
-                                drawtext_parts.push(format!(
-                                    "shadowx={}:shadowy={}:shadowcolor={}",
-                                    offset,
-                                    offset,
-                                    color_for_filter(shadow_c)
-                                ));
-                            }
-                        }
-
-                        let mut pad_chain = format!(
-                            "color=c=black@0.0:s={}x{}:d={:.2},format=rgba,drawtext={}",
-                            char_pad_size, char_pad_size, duration, drawtext_parts.join(":")
-                        );
-
-                        if text.is_italic.unwrap_or(false) {
-                            pad_chain.push_str(",shear=shx=-0.22:c=none");
-                        }
-
-                        if total_rot.abs() > 0.1 {
-                            pad_chain.push_str(&format!(
-                                ",rotate={:.1}*PI/180:c=none:ow=rotw({:.1}*PI/180):oh=roth({:.1}*PI/180)",
-                                total_rot, total_rot, total_rot
-                            ));
-                        }
-
-                        let pad_label = format!("[tc_{}_{}]", layer_idx + 1, char_idx);
-                        let next_stream = format!("[v_{}_{}]", layer_idx + 1, char_idx);
-                        graph_parts.push(format!("{}{}", pad_chain, pad_label));
-                        graph_parts.push(format!(
-                            "{}{}overlay={:.0}-w/2:{:.0}-h/2:eof_action=pass{}",
-                            current_stream, pad_label, char_cx, char_cy, next_stream
-                        ));
-                        current_stream = next_stream;
-                    }
                 }
             }
         }
@@ -1480,16 +1325,7 @@ fn build_filter_graph(plan: &RenderPlan) -> String {
         } else if plan.is_avif() || plan.is_mp4() {
             graph_parts.push(format!("{}format=yuv420p[vout]", current_stream));
         } else {
-            let dither = match plan.quality.as_deref() {
-                Some("low") => "bayer:bayer_scale=3",
-                Some("high") => "sierra2_4a",
-                Some("none") => "none",
-                _ => "sierra2_4a",
-            };
-            graph_parts.push(format!(
-                "{}split[gif][palette];[palette]palettegen=stats_mode=diff[p];[gif][p]paletteuse=dither={}[vout]",
-                current_stream, dither
-            ));
+            graph_parts.push(format!("{}{}", current_stream, gif_palette_tail(plan)));
         }
 
         graph_parts.join(";")
