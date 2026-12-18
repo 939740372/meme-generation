@@ -371,15 +371,50 @@ export const playbackSequence = computed<PlaybackStep[]>(() => {
   });
 });
 
-/** 带显示范围、会参与导出的文字图层存在（导出前需要帧集）。 */
-export const hasRangedTextLayers = computed(
-  () =>
-    useText.value &&
-    textLayers.value.some((layer) => layer.visible && layer.text.trim().length > 0 && Boolean(layer.frameSpan)),
-);
+/**
+ * 当前片段可能覆盖的源时间窗口（毫秒）。没有帧号有效的帧集时只能按预计值判断：真实帧数可能比预计多 1 帧、
+ * 锚点按整毫秒取整，所以前后各留 1.5 帧余量（宁可多校准一次，也不漏掉落在边界帧上的修改）。
+ */
+function clipSourceWindowMs(): { lo: number; hi: number } {
+  const sfps = sampleFps(Number(fps.value), currentVideoFilter.value);
+  const margin = sfps > 0 ? 1500 / sfps : 0;
+  return { lo: Number(startSecs.value) * 1000 - margin, hi: Number(endSecs.value) * 1000 + margin };
+}
 
-/** 导出/加入队列前必须有帧号有效的帧集（有逐帧编辑或逐帧文字）。 */
-export const needsFrameSetForExport = computed(() => hasFrameEdits.value || hasRangedTextLayers.value);
+/** 存在作用于当前片段的逐帧修改（跳过 / 定格 / 特效 / 单独画质）；超出范围、暂停生效的修改不算。 */
+const hasApplicableFrameEdits = computed(() => {
+  if (exportFrameBasis.value) {
+    const resolved = resolvedFrameEdits.value;
+    return resolved.overrides.size > 0 || resolved.skipped.size > 0 || resolved.holds.size > 0;
+  }
+  const { lo, hi } = clipSourceWindowMs();
+  const edits = frameEditsBySource.value;
+  return [edits.overrides, edits.skipped, edits.holds].some((record) =>
+    Object.keys(record).some((key) => {
+      const ms = Number(key);
+      return ms >= lo && ms <= hi;
+    }),
+  );
+});
+
+/** 存在会参与导出、且显示范围与当前片段有交集的逐帧文字图层。 */
+const hasApplicableRangedText = computed(() => {
+  if (!useText.value) return false;
+  const basis = exportFrameBasis.value;
+  const { lo, hi } = clipSourceWindowMs();
+  return textLayers.value.some((layer) => {
+    if (!layer.visible || layer.text.trim().length === 0 || !layer.frameSpan) return false;
+    if (basis) return spanToRange(layer.frameSpan, basis.startSecs, basis.sampleFps, basis.frameCount) !== null;
+    const span = normalizeSpan(layer.frameSpan);
+    return span.endMs >= lo && span.startMs <= hi;
+  });
+});
+
+/**
+ * 导出 / 加入队列前必须有帧号有效的帧集：有作用于当前片段的逐帧修改或逐帧文字（FR-16：超出范围的修改暂停生效，
+ * 不触发校准，也不受 600 帧上限限制）。为 false 时导出计划不含 frameEdits，逐帧文字图层被剔除。
+ */
+export const needsFrameSetForExport = computed(() => hasApplicableFrameEdits.value || hasApplicableRangedText.value);
 
 /** 逐帧模式锁定截取范围、帧率、裁切、输出宽度/尺寸预设与视频预设（design §2.1）。 */
 export const isFrameModeLocked = computed(() => frameMode.value === "frames");

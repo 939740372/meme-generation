@@ -1,8 +1,15 @@
 // 单个导出任务的启动/取消，以及桌面端渲染事件分发（单任务 / 批量队列）。
 import { ref } from "vue";
-import { cancelRender, listenForRenderEvents, renderGif } from "@/lib/desktop";
+import {
+  cancelRender,
+  listenForRenderEvents,
+  parseCommandError,
+  renderGif,
+  type RenderPlan,
+} from "@/lib/desktop";
 import { readableError, readableRenderError } from "@/lib/format";
 import { exportFormat, outputPath } from "./exportSettings";
+import { cancelExtraction, invalidateFrameSet } from "./frames";
 import { addHistoryRecord } from "./history";
 import {
   activeQueueItemId,
@@ -22,9 +29,12 @@ import {
   taskId,
 } from "./session";
 import { exportResultDismissed } from "./ui";
-import { buildRenderPlan, canRender } from "./workspace";
+import { buildRenderPlan, canRender, isPreparingFrameExport, prepareFrameExport } from "./workspace";
 
 export const stopListening = ref<(() => void) | null>(null);
+
+/** 当前单个导出实际提交的计划（完成后写入历史）。 */
+let renderingPlan: RenderPlan | null = null;
 
 export async function startRender(): Promise<void> {
   if (!canRender.value) {
@@ -37,21 +47,47 @@ export async function startRender(): Promise<void> {
   errorMessage.value = "";
   progress.value = 0;
   outputBytes.value = 0;
-  status.value = "rendering";
-  statusMessage.value = "正在启动 FFmpeg…";
 
-  try {
-    const plan = buildRenderPlan();
-    outputPath.value = plan.outputPath;
-    taskId.value = await renderGif(plan);
-  } catch (error) {
-    status.value = "failed";
-    statusMessage.value = "FFmpeg 没有启动成功。";
-    errorMessage.value = readableError(error);
+  // 逐帧修改：必要时重新抽帧校准，并做全部跳过 / 帧数上限 / MP4 原声确认等检查
+  if (!(await prepareFrameExport("export"))) {
+    return;
+  }
+
+  // Rust 判定帧集过期（如源文件在抽帧后被修改）时重新校准并自动重试一次
+  for (let attempt = 0; ; attempt += 1) {
+    status.value = "rendering";
+    progress.value = 0;
+    statusMessage.value = "正在启动 FFmpeg…";
+    try {
+      const plan = buildRenderPlan();
+      outputPath.value = plan.outputPath;
+      renderingPlan = plan;
+      taskId.value = await renderGif(plan);
+      return;
+    } catch (error) {
+      if (attempt === 0 && parseCommandError(error).code === "FRAME_EDITS_STALE") {
+        invalidateFrameSet();
+        if (await prepareFrameExport("export", { skipConfirm: true })) {
+          continue;
+        }
+        return;
+      }
+      renderingPlan = null;
+      status.value = "failed";
+      statusMessage.value = "FFmpeg 没有启动成功。";
+      errorMessage.value = readableError(error);
+      return;
+    }
   }
 }
 
 export async function stopRender(): Promise<void> {
+  // 导出前的逐帧校准（重新抽帧）中：取消抽帧，导出不会开始
+  if (isPreparingFrameExport.value) {
+    statusMessage.value = "正在取消…";
+    cancelExtraction();
+    return;
+  }
   if (!taskId.value) {
     return;
   }
@@ -101,7 +137,7 @@ export async function connectDesktopEvents(): Promise<void> {
             item.outputPath = event.outputPath;
             item.stageMessage = "已完成导出";
             saveQueueToStorage();
-            await addHistoryRecord(event.outputPath, event.outputBytes);
+            await addHistoryRecord(event.outputPath, event.outputBytes, item.plan);
           }
           queueTaskId.value = null;
           activeQueueItemId.value = null;
@@ -121,7 +157,9 @@ export async function connectDesktopEvents(): Promise<void> {
         outputPath.value = event.outputPath;
         const fmtLabel = exportFormat.value === "mp4" ? "MP4 微视频" : exportFormat.value === "avif" ? "AVIF" : exportFormat.value === "webp" ? "WebP" : "GIF";
         statusMessage.value = `${fmtLabel} 已导出，可以打开文件查看。`;
-        await addHistoryRecord(event.outputPath, event.outputBytes);
+        const renderedPlan = renderingPlan ?? undefined;
+        renderingPlan = null;
+        await addHistoryRecord(event.outputPath, event.outputBytes, renderedPlan);
       },
       onFailed: (event) => {
         // 队列任务事件

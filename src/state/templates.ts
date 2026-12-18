@@ -11,6 +11,8 @@ import {
 import { applyPreset, exportFormat, selectedPresetId, setExportFormat } from "./exportSettings";
 import { getMediaScaleFactor, media } from "./media";
 import {
+  activeLayer,
+  activeLayerId,
   text,
   textArcRadius,
   textBoxColor,
@@ -25,6 +27,7 @@ import {
   textStrokeWidth,
   textUseBox,
   textX,
+  textLayers,
   textY,
   useText,
 } from "./textLayers";
@@ -48,7 +51,24 @@ export function loadTemplates(): void {
   customTemplates.value = getCustomTemplates();
 }
 
+/**
+ * “存为模板”只取普通文字图层的样式，不包含逐帧文字（frame-editor requirements FR-13）：当前图层带显示范围时
+ * 切换到第一个普通图层；没有普通图层时提示并返回 false。
+ */
+function ensureTemplateSourceLayer(): boolean {
+  if (!activeLayer.value?.frameSpan) return true;
+  const plain = textLayers.value.find((layer) => !layer.frameSpan);
+  if (!plain) {
+    showToast("逐帧文字不能存为模板，请先添加一个作用于全部帧的文字图层", "error");
+    return false;
+  }
+  activeLayerId.value = plain.id;
+  showToast("存为模板不包含逐帧文字，已切换到普通文字图层", "info");
+  return true;
+}
+
 export function openSaveTemplateModal(): void {
+  if (!ensureTemplateSourceLayer()) return;
   newTemplateName.value = "我的排版模板";
   isSaveTemplateModalOpen.value = true;
   nextTick(() => {
@@ -59,6 +79,10 @@ export function openSaveTemplateModal(): void {
 export function confirmSaveTemplate(): void {
   const name = newTemplateName.value.trim();
   if (!name) return;
+  if (activeLayer.value?.frameSpan) {
+    showToast("逐帧文字不能存为模板，请选择作用于全部帧的文字图层", "error");
+    return;
+  }
 
   let xRatio = 0.5;
   let yRatio = 0.85;

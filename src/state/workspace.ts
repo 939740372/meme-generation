@@ -1,13 +1,15 @@
-// 工作区级操作：可导出判断、导出计划快照、导入视频与默认参数、重置工作区。
-import { computed, nextTick } from "vue";
+// 工作区级操作：可导出判断、导出计划快照（含逐帧修改）、导出前的逐帧检查、导入视频与默认参数、重置工作区。
+import { computed, nextTick, ref } from "vue";
 import { PRESETS } from "@/lib/catalog";
 import {
   pickVideo,
   probeMedia,
   type MediaInfo,
   type RenderPlan,
+  type TextOverlay,
 } from "@/lib/desktop";
 import { readableError } from "@/lib/format";
+import { MAX_OUTPUT_FRAMES, normalizeSpan, spanToRange } from "@/lib/frameMath";
 import { clearDraftFromStorage } from "@/lib/templates";
 import {
   bgmDuration,
@@ -41,14 +43,27 @@ import {
   outputWidth,
   selectedPresetId,
 } from "./exportSettings";
+import {
+  buildFrameEditsForPlan,
+  ensureFreshFrameSet,
+  exportFrameBasis,
+  frameExtraction,
+  frameModeAvailability,
+  hasTimingEdits,
+  keptFrameCount,
+  needsFrameSetForExport,
+  outputFrameCount,
+  registerFramePlanBuilder,
+  resetFrameEditor,
+} from "./frames";
 import { inputPath, media } from "./media";
 import { setupVideoPreview } from "./playback";
-import { errorMessage, isBusy, status, statusMessage } from "./session";
+import { errorMessage, isBusy, progress, status, statusMessage } from "./session";
 import { updateStageSize } from "./stage";
 import { imagePath, imagePreviewUrl, imageWidth, imageX, imageY, useImage } from "./sticker";
-import { activeLayerId, textLayers, useText } from "./textLayers";
+import { activeLayerId, clearLayerFrameSpans, textLayers, useText } from "./textLayers";
 import { endSecs, startSecs } from "./timeline";
-import { showToast } from "./ui";
+import { confirmAction, showToast } from "./ui";
 
 export const canRender = computed(
   () => Boolean(media.value && inputPath.value && outputPath.value && !isBusy.value),
@@ -97,6 +112,12 @@ export async function chooseVideo(): Promise<void> {
       return;
     }
 
+    // 更换视频：清空逐帧修改并释放帧目录，逐帧文字变为普通图层；重新选择同一文件只释放帧集
+    // （文件可能已被修改），保留逐帧修改与显示范围。
+    const sameInput = selected === inputPath.value;
+    resetFrameEditor({ clearEdits: !sameInput });
+    if (!sameInput) clearLayerFrameSpans();
+
     inputPath.value = selected;
     statusMessage.value = "正在读取视频信息…";
     const nextMedia = await probeMedia(selected);
@@ -113,29 +134,50 @@ export async function chooseVideo(): Promise<void> {
   }
 }
 
+/**
+ * 当前工作区的导出计划。逐帧部分（frame-editor design §4.3、§5）：带显示范围的图层附带 frameRange（帧号）与
+ * frameSpan（源时间，供“载入参数”恢复），与当前片段没有交集的图层被剔除；没有帧号有效的帧集时（没有需要校准的
+ * 逐帧内容，见 prepareFrameExport）逐帧文字图层全部剔除，绝不当作全部帧导出。逐帧修改换算为 frameEdits 追加在
+ * 最后。没有逐帧修改与逐帧文字时与原计划逐字节一致。
+ */
 export function buildRenderPlan(): RenderPlan {
   const finalOut = ensureFormatExtension(outputPath.value.trim(), exportFormat.value);
+  const basis = exportFrameBasis.value;
   const activeLayers = textLayers.value
     .filter((l) => l.visible && l.text.trim().length > 0)
-    .map((l) => ({
-      id: l.id,
-      text: l.text,
-      x: Number(l.x),
-      y: Number(l.y),
-      size: Number(l.size),
-      color: l.color,
-      strokeWidth: Number(l.strokeWidth),
-      strokeColor: l.strokeColor,
-      useBox: Boolean(l.useBox),
-      boxColor: l.boxColor,
-      boxOpacity: Number(l.boxOpacity),
-      visible: true,
-      rotation: l.rotation ? Number(l.rotation) : 0,
-      arcRadius: l.arcRadius ? Number(l.arcRadius) : 0,
-      isItalic: Boolean(l.isItalic),
-      shadowOffset: l.shadowOffset ? Number(l.shadowOffset) : 0,
-      shadowColor: l.shadowColor || "#000000",
-    }));
+    .flatMap((l): TextOverlay[] => {
+      const overlay: TextOverlay = {
+        id: l.id,
+        text: l.text,
+        x: Number(l.x),
+        y: Number(l.y),
+        size: Number(l.size),
+        color: l.color,
+        strokeWidth: Number(l.strokeWidth),
+        strokeColor: l.strokeColor,
+        useBox: Boolean(l.useBox),
+        boxColor: l.boxColor,
+        boxOpacity: Number(l.boxOpacity),
+        visible: true,
+        rotation: l.rotation ? Number(l.rotation) : 0,
+        arcRadius: l.arcRadius ? Number(l.arcRadius) : 0,
+        isItalic: Boolean(l.isItalic),
+        shadowOffset: l.shadowOffset ? Number(l.shadowOffset) : 0,
+        shadowColor: l.shadowColor || "#000000",
+      };
+      if (l.frameSpan) {
+        const span = normalizeSpan(l.frameSpan);
+        const range = basis ? spanToRange(span, basis.startSecs, basis.sampleFps, basis.frameCount) : null;
+        if (!range) return [];
+        overlay.frameRange = range;
+        overlay.frameSpan = span;
+      }
+      return [overlay];
+    });
+  const hasTextLayers = useText.value && activeLayers.length > 0;
+  const frameEdits = buildFrameEditsForPlan({
+    force: hasTextLayers && activeLayers.some((layer) => layer.frameRange),
+  });
 
   return {
     inputPath: inputPath.value,
@@ -161,8 +203,8 @@ export function buildRenderPlan(): RenderPlan {
           vignette: Boolean(imageAdjustments.vignette),
         }
       : null,
-    textOverlay: useText.value && activeLayers.length > 0 ? activeLayers[0] : null,
-    textLayers: useText.value && activeLayers.length > 0 ? activeLayers : null,
+    textOverlay: hasTextLayers ? activeLayers[0] : null,
+    textLayers: hasTextLayers ? activeLayers : null,
     imageOverlay:
       useImage.value && imagePath.value
         ? {
@@ -176,12 +218,109 @@ export function buildRenderPlan(): RenderPlan {
     bgmOverlay: bgmOverlay.value,
     sourceWidth: media.value?.width,
     sourceHeight: media.value?.height,
+    ...(frameEdits ? { frameEdits } : {}),
   };
+}
+
+// 精确渲染（frames.ts，层级更低）通过注册的构建函数取得完整导出计划。
+registerFramePlanBuilder(buildRenderPlan);
+
+/** 导出前的逐帧校准（重新抽帧）进行中：顶栏“取消”应取消抽帧（render.stopRender）。 */
+export const isPreparingFrameExport = ref(false);
+
+const CALIBRATING_MESSAGE = "正在重新抽帧以校准逐帧修改…";
+
+export type FrameExportPurpose = "export" | "queue";
+
+/**
+ * 导出 / 加入队列前的逐帧检查（frame-editor design §2.1、§6）：
+ * 1. 有逐帧修改或逐帧文字、但帧集的帧号对当前参数无效 → 自动重新抽帧（进度显示在顶栏状态，“取消”可中止）；
+ * 2. 全部帧被跳过 / 输出超过 3600 帧 → 提示并阻止；
+ * 3. MP4 保留原声且存在跳过或定格 → 二次确认“原声不会随跳过/定格同步”（skipConfirm 跳过，用于自动重试）。
+ * 返回 true 表示可以继续 buildRenderPlan()。没有逐帧修改与逐帧文字时直接返回 true。
+ */
+export async function prepareFrameExport(
+  purpose: FrameExportPurpose,
+  options: { skipConfirm?: boolean } = {},
+): Promise<boolean> {
+  if (!needsFrameSetForExport.value) return true;
+
+  if (!exportFrameBasis.value && !frameModeAvailability.value.available) {
+    const reason = `逐帧修改需要先按当前参数抽帧校准：${frameModeAvailability.value.reason}。`;
+    if (purpose === "export") {
+      status.value = "failed";
+      statusMessage.value = "逐帧修改校准失败，导出没有开始。";
+      errorMessage.value = reason;
+    } else {
+      showToast(`无法加入队列：${reason}`, "error");
+    }
+    return false;
+  }
+
+  if (!exportFrameBasis.value) {
+    const before = { status: status.value, message: statusMessage.value, progress: progress.value };
+    isPreparingFrameExport.value = true;
+    status.value = "rendering";
+    progress.value = 0;
+    statusMessage.value = `${CALIBRATING_MESSAGE} 0%`;
+    let ok = false;
+    try {
+      ok = await ensureFreshFrameSet({
+        onProgress: (value) => {
+          if (!isPreparingFrameExport.value) return;
+          progress.value = value;
+          statusMessage.value = `${CALIBRATING_MESSAGE} ${Math.round(value)}%`;
+        },
+      });
+    } finally {
+      isPreparingFrameExport.value = false;
+      status.value = before.status;
+      statusMessage.value = before.message;
+      progress.value = before.progress;
+    }
+    if (!ok) {
+      const failed = frameExtraction.value.status === "failed";
+      const reason = failed ? frameExtraction.value.error || "抽帧失败。" : "已取消抽帧。";
+      if (purpose === "export") {
+        status.value = failed ? "failed" : "cancelled";
+        statusMessage.value = failed ? "逐帧修改校准失败，导出没有开始。" : "已取消导出。";
+        if (failed) errorMessage.value = reason;
+      } else {
+        showToast(failed ? `无法加入队列：${reason}` : "已取消加入队列", failed ? "error" : "info");
+      }
+      return false;
+    }
+  }
+
+  if (keptFrameCount.value < 1) {
+    showToast("所有帧都被跳过，至少需要保留 1 帧才能导出", "error");
+    return false;
+  }
+  if (outputFrameCount.value > MAX_OUTPUT_FRAMES) {
+    showToast(`导出总帧数 ${outputFrameCount.value} 超过 ${MAX_OUTPUT_FRAMES} 帧上限，请降低定格倍数`, "error");
+    return false;
+  }
+  if (
+    !options.skipConfirm &&
+    exportFormat.value === "mp4" &&
+    includeAudio.value &&
+    media.value?.hasAudio !== false &&
+    hasTimingEdits.value
+  ) {
+    return confirmAction({
+      title: "原声不会随跳过/定格同步",
+      message:
+        "跳过与定格只改变画面节奏，MP4 保留的原视频声音仍按原始片段播放，可能与画面错位。如不需要原声，可在“媒体”中关闭“保留原视频声音”。",
+      confirmLabel: purpose === "export" ? "仍然导出" : "仍然加入队列",
+    });
+  }
+  return true;
 }
 
 export function resetWorkspace(): void {
   clearDraftAutoSaveTimer();
   clearDraftFromStorage();
+  resetFrameEditor();
   media.value = null;
   inputPath.value = "";
   outputPath.value = "";

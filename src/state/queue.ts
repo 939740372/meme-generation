@@ -1,6 +1,6 @@
 // 批量导出队列：持久化、FIFO 串行调度、重试/移除/清空、载入队列参数。
 import { computed, ref } from "vue";
-import { cancelRender, renderGif } from "@/lib/desktop";
+import { cancelRender, parseCommandError, renderGif } from "@/lib/desktop";
 import { readableError } from "@/lib/format";
 import {
   createQueueItem,
@@ -13,7 +13,11 @@ import { loadHistoryPlan } from "./history";
 import { media } from "./media";
 import { isDesktop, status } from "./session";
 import { showToast } from "./ui";
-import { buildRenderPlan, canRender } from "./workspace";
+import { buildRenderPlan, canRender, prepareFrameExport } from "./workspace";
+
+/** 队列项的帧集签名已过期（源文件被修改）：计划需要按当前文件重新校准。 */
+const QUEUE_FRAME_EDITS_STALE =
+  "逐帧修改所基于的帧集已过期（源文件或参数已变化）：请载入该任务参数后重新加入队列。";
 
 // 队列调度状态
 export const queueItems = ref<QueueItem[]>([]);
@@ -54,9 +58,13 @@ export function loadQueueFromStorage(): void {
   }
 }
 
-export function addToQueue(): void {
+/** 加入导出队列；有逐帧修改时先校准帧集并做导出前检查（workspace.prepareFrameExport）。 */
+export async function addToQueue(): Promise<void> {
   if (!canRender.value) {
     showToast("请先选择视频并配置有效导出参数", "error");
+    return;
+  }
+  if (!(await prepareFrameExport("queue"))) {
     return;
   }
   const plan = buildRenderPlan();
@@ -128,7 +136,8 @@ export async function runQueueScheduler(): Promise<void> {
   } catch (error) {
     nextItem.status = "failed";
     nextItem.stageMessage = "启动失败";
-    nextItem.errorMessage = readableError(error);
+    nextItem.errorMessage =
+      parseCommandError(error).code === "FRAME_EDITS_STALE" ? QUEUE_FRAME_EDITS_STALE : readableError(error);
     activeQueueItemId.value = null;
     queueTaskId.value = null;
     saveQueueToStorage();
