@@ -1,8 +1,13 @@
 // 多文字图层，以及指向当前图层属性的可写 computed 代理。
 import { computed, ref } from "vue";
+import type { FrameSpan } from "@/lib/desktop";
+import { normalizeSpan, spanContainsTime } from "@/lib/frameMath";
 import type { CanvasTextLayer } from "@/lib/templates";
 import { getMediaScaleFactor, media } from "./media";
 import { restoreGuard } from "./session";
+
+/** 文字图层上限（与 Rust MAX_TEXT_LAYERS 一致，frame-editor design §9）。 */
+export const MAX_TEXT_LAYERS = 16;
 
 export const useText = ref(false);
 export const textLayers = ref<CanvasTextLayer[]>([
@@ -33,7 +38,7 @@ export const activeLayer = computed(() => {
 });
 
 export function addTextLayer(): void {
-  if (textLayers.value.length >= 4) return;
+  if (textLayers.value.length >= MAX_TEXT_LAYERS) return;
   useText.value = true;
   const newIndex = textLayers.value.length + 1;
   const id = `layer-${Date.now()}`;
@@ -81,6 +86,76 @@ export function removeTextLayer(id: string): void {
 
 export function toggleLayerVisibility(layer: CanvasTextLayer): void {
   layer.visible = !layer.visible;
+}
+
+/* ---------- 逐帧文字：显示范围（frameSpan，源视频时间锚点） ---------- */
+
+let frameLayerSeq = 0;
+
+/**
+ * 新增一个只在 span 范围内显示的文字图层，文字中心放在 centre（源像素，通常是输出画面中心），并设为当前图层。
+ * 达到 MAX_TEXT_LAYERS 时不新增并返回 null，否则返回新图层 id。帧号 ↔ span 的换算见 state/frames.ts。
+ */
+export function addTextLayerForFrames(
+  span: FrameSpan,
+  centre: { x: number; y: number },
+  text = "逐帧文字",
+): string | null {
+  if (textLayers.value.length >= MAX_TEXT_LAYERS) return null;
+  useText.value = true;
+  frameLayerSeq += 1;
+  const id = `layer-${Date.now()}-${frameLayerSeq}`;
+  const scaleFactor = getMediaScaleFactor();
+  const size = Math.min(512, Math.max(12, Math.round(32 * scaleFactor)));
+  const estimatedWidth = Math.max(1, text.length) * size;
+  textLayers.value.push({
+    id,
+    text,
+    x: Math.max(0, Math.round(centre.x - estimatedWidth / 2)),
+    y: Math.max(0, Math.round(centre.y - size / 2)),
+    size,
+    color: "#ffffff",
+    strokeWidth: Math.max(1, Math.round(2 * scaleFactor)),
+    strokeColor: "#000000",
+    useBox: false,
+    boxColor: "#000000",
+    boxOpacity: 0.6,
+    visible: true,
+    rotation: 0,
+    arcRadius: 0,
+    isItalic: false,
+    shadowOffset: 0,
+    shadowColor: "#000000",
+    frameSpan: normalizeSpan(span),
+  });
+  activeLayerId.value = id;
+  return id;
+}
+
+/** 设置图层显示范围（起止颠倒时自动交换）；null = 全部帧（删除 frameSpan 字段）。 */
+export function setLayerFrameSpan(id: string, span: FrameSpan | null): void {
+  const layer = textLayers.value.find((l) => l.id === id);
+  if (!layer) return;
+  if (span) {
+    layer.frameSpan = normalizeSpan(span);
+  } else if (layer.frameSpan !== undefined) {
+    delete layer.frameSpan;
+  }
+}
+
+/** 清除所有图层的显示范围（更换视频时：旧视频的源时间锚点没有意义）。 */
+export function clearLayerFrameSpans(): void {
+  for (const layer of textLayers.value) {
+    if (layer.frameSpan !== undefined) delete layer.frameSpan;
+  }
+}
+
+/**
+ * 剪辑模式：图层在源视频时间 ms 是否显示（没有 frameSpan 时始终显示）。frameMs 为一帧在源视频中的时长，
+ * 使范围末帧之后的一帧时间内仍显示（见 frameMath.spanContainsTime）；按当前播放头判断请用 frames.isLayerVisibleAtPlayhead。
+ */
+export function isLayerVisibleAt(layer: CanvasTextLayer, ms: number, frameMs = 0): boolean {
+  return spanContainsTime(layer.frameSpan, ms, frameMs);
 }
 
 export const text = computed({

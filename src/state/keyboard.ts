@@ -6,8 +6,20 @@
 //   标签页、选项、滑块、菜单项等）上时切换播放；忽略按住不放产生的重复按键，以及已被控件 preventDefault 的事件。
 //   鼠标点击后留在按钮上的焦点（Chromium / WebView2 点击即聚焦按钮）和指针操作后由脚本移回触发器的焦点
 //   （如导出菜单选择后）不接管空格：空格仍切换播放并阻止按钮被激活，与原版一致。
+// 逐帧模式（frame-editor design §2.1，焦点不在输入框时）：← / → 上一帧 / 下一帧，Shift 扩展选区；
+// Home / End 首帧 / 末帧（Shift 扩展）；空格播放 / 暂停逐帧播放；Esc 依次关闭弹出层 → 退出精确渲染 →
+// 选区收拢到当前帧，都没有时再收起素材面板。自行处理方向键的控件必须 preventDefault（控件库的分段、标签页、
+// 选择器、菜单已经这样做），全局处理器跳过已被 preventDefault 的事件。
 // 只导入控件库中的纯 TS 模块（不依赖任何 .vue 文件）。
 import { hasDismissLayer } from "@/components/ui/usePopover";
+import {
+  frameMode,
+  goToFirstFrame,
+  goToLastFrame,
+  handleFrameEscape,
+  stepFrame,
+  toggleFramePlayback,
+} from "./frames";
 import { media } from "./media";
 import { togglePlayPreview } from "./playback";
 import { isDrawerOpen } from "./ui";
@@ -86,8 +98,35 @@ function getKeyTarget(e: KeyboardEvent): HTMLElement | null {
   return document.activeElement instanceof HTMLElement ? document.activeElement : null;
 }
 
+function isTextEntryTarget(target: HTMLElement | null): boolean {
+  return Boolean(target && (target.isContentEditable || target.closest(TEXT_ENTRY_SELECTOR)));
+}
+
+/** 逐帧模式的导航与 Esc；返回是否已处理该按键。 */
+function handleFrameKeydown(e: KeyboardEvent): boolean {
+  if (e.altKey || e.ctrlKey || e.metaKey) return false;
+  if (e.key === "Escape") {
+    if (hasDismissLayer() || !handleFrameEscape()) return false;
+    e.preventDefault();
+    return true;
+  }
+  const isStep = e.key === "ArrowLeft" || e.key === "ArrowRight";
+  const isJump = e.key === "Home" || e.key === "End";
+  if (!isStep && !isJump) return false;
+  if (isTextEntryTarget(getKeyTarget(e)) || hasDismissLayer()) return false;
+  e.preventDefault();
+  const options = { extend: e.shiftKey };
+  if (e.key === "ArrowLeft") stepFrame(-1, options);
+  else if (e.key === "ArrowRight") stepFrame(1, options);
+  else if (e.key === "Home") goToFirstFrame(options);
+  else goToLastFrame(options);
+  return true;
+}
+
 export function handleKeydown(e: KeyboardEvent): void {
   if (e.defaultPrevented || e.isComposing) return;
+
+  if (frameMode.value === "frames" && handleFrameKeydown(e)) return;
 
   if (e.key === "Escape") {
     if (isDrawerOpen.value && !hasDismissLayer()) {
@@ -98,7 +137,7 @@ export function handleKeydown(e: KeyboardEvent): void {
 
   if (e.code === "Space") {
     const target = getKeyTarget(e);
-    if (target && (target.isContentEditable || target.closest(TEXT_ENTRY_SELECTOR))) {
+    if (isTextEntryTarget(target)) {
       return;
     }
     if (hasDismissLayer()) {
@@ -106,6 +145,13 @@ export function handleKeydown(e: KeyboardEvent): void {
     }
     // 经键盘获得焦点的按钮类控件自行响应空格（原生按钮在 keyup 时激活）
     if (target && target === keyboardFocusedElement && target.closest(SPACE_OWNER_SELECTOR)) {
+      return;
+    }
+    if (frameMode.value === "frames") {
+      e.preventDefault();
+      if (!e.repeat) {
+        toggleFramePlayback();
+      }
       return;
     }
     if (media.value) {

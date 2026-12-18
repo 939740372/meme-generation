@@ -36,6 +36,7 @@ import {
   activeLayerId,
   addTextLayer,
   hasAdvancedTextActive,
+  MAX_TEXT_LAYERS,
   openSaveTemplateModal,
   openTemplatesDrawer,
   removeTextLayer,
@@ -150,8 +151,8 @@ function formatPercent(value: number): string {
     <UiSection title="文字图层" :icon="Layers">
       <template #actions>
         <UiButton
-          v-if="textLayers.length < 4"
-          v-tooltip="'添加文字图层（最多 4 个）'"
+          v-if="textLayers.length < MAX_TEXT_LAYERS"
+          v-tooltip="`添加文字图层（最多 ${MAX_TEXT_LAYERS} 个）`"
           variant="ghost"
           size="sm"
           :icon="Plus"
