@@ -7,19 +7,21 @@ use std::{
     fs,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, ChildStderr, Command, ExitStatus, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
-    thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 mod frame_edits;
+mod frames;
 
 use frame_edits::{FrameEdits, FrameRange, NormalizedFrameEdits};
+use frames::TempDirGuard;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -640,7 +642,20 @@ fn validate_image_adjustments(adj: &ImageAdjustments) -> CommandResult<()> {
 /// Maximum number of visible text layers per export (frontend uses the same limit).
 const MAX_TEXT_LAYERS: usize = 16;
 
+/// Full validation before an export.
 fn validate_render_plan(plan: &RenderPlan, media: &MediaInfo) -> CommandResult<()> {
+    validate_plan(plan, media, true)
+}
+
+/// Validation before a single-frame preview: like an export, but the output
+/// path is never written, so it is not checked.
+fn validate_preview_plan(plan: &RenderPlan, media: &MediaInfo) -> CommandResult<()> {
+    validate_plan(plan, media, false)
+}
+
+/// The settings that decide which frames the base chain produces (time range,
+/// output width, fps, crop); this is all frame extraction needs.
+fn validate_frame_source(plan: &RenderPlan, media: &MediaInfo) -> CommandResult<()> {
     if !plan.start_secs.is_finite()
         || !plan.end_secs.is_finite()
         || plan.start_secs < 0.0
@@ -672,6 +687,11 @@ fn validate_render_plan(plan: &RenderPlan, media: &MediaInfo) -> CommandResult<(
             return Err(app_error("INVALID_CROP", "裁切区域必须完整落在原视频画面内。"));
         }
     }
+    Ok(())
+}
+
+fn validate_plan(plan: &RenderPlan, media: &MediaInfo, check_output: bool) -> CommandResult<()> {
+    validate_frame_source(plan, media)?;
 
     let active_layers = plan.active_text_layers();
     if active_layers.len() > MAX_TEXT_LAYERS {
@@ -759,6 +779,17 @@ fn validate_render_plan(plan: &RenderPlan, media: &MediaInfo) -> CommandResult<(
         }
     }
 
+    if check_output {
+        validate_output_target(plan)?;
+    }
+
+    // Per-frame edits (signature, indices, holds, text frame ranges).
+    frame_edits::validate_plan_frame_edits(plan, &active_layers)?;
+
+    Ok(())
+}
+
+fn validate_output_target(plan: &RenderPlan) -> CommandResult<()> {
     let output_path = Path::new(&plan.output_path);
     let ext = output_path
         .extension()
@@ -793,10 +824,6 @@ fn validate_render_plan(plan: &RenderPlan, media: &MediaInfo) -> CommandResult<(
     if !parent.exists() || !parent.is_dir() {
         return Err(app_error("OUTPUT_DIRECTORY_INVALID", "输出目录不存在或不可用。"));
     }
-
-    // Per-frame edits (signature, indices, holds, text frame ranges).
-    frame_edits::validate_plan_frame_edits(plan, &active_layers)?;
-
     Ok(())
 }
 
@@ -1255,8 +1282,32 @@ fn build_filter_graph(plan: &RenderPlan) -> String {
     build_filter_graph_with_font(plan, detect_system_font().as_deref())
 }
 
+/// What a filter graph is built for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GraphTarget {
+    /// The full export graph (timing chain, reverse and format tail included).
+    Export,
+    /// Single-frame preview of source-order frame `n`: everything up to the
+    /// sticker overlay, then `select='eq(n,K)'` (no timing, reverse or format tail).
+    Preview(u32),
+}
+
+/// Tail of a preview graph: keeps only source-order frame `frame`.
+fn preview_select(frame: u32) -> String {
+    format!("select='eq(n,{})'[vout]", frame)
+}
+
+/// Graph for a single-frame preview of `frame` (see `GraphTarget::Preview`).
+fn build_preview_graph(plan: &RenderPlan, frame: u32) -> String {
+    build_filter_graph_for(plan, detect_system_font().as_deref(), GraphTarget::Preview(frame))
+}
+
 /// `build_filter_graph` with an explicit font so graph strings are deterministic in tests.
 fn build_filter_graph_with_font(plan: &RenderPlan, fontfile: Option<&str>) -> String {
+    build_filter_graph_for(plan, fontfile, GraphTarget::Export)
+}
+
+fn build_filter_graph_for(plan: &RenderPlan, fontfile: Option<&str>, target: GraphTarget) -> String {
     let crop_x = plan.crop.as_ref().map(|c| c.x).unwrap_or(0);
     let crop_y = plan.crop.as_ref().map(|c| c.y).unwrap_or(0);
     let base_width = plan
@@ -1285,7 +1336,10 @@ fn build_filter_graph_with_font(plan: &RenderPlan, fontfile: Option<&str>) -> St
             .as_ref()
             .and_then(|edits| frame_edits::range_enable(layer.frame_range.as_ref(), edits.frame_count))
     };
-    let post_filters = post_overlay_filters(plan, edits.as_ref());
+    let post_filters = match target {
+        GraphTarget::Export => post_overlay_filters(plan, edits.as_ref()),
+        GraphTarget::Preview(_) => Vec::new(),
+    };
 
     let mut source = base_chain(plan);
     for filter in adjustment_and_effect_filters(plan, edits.as_ref()) {
@@ -1316,7 +1370,10 @@ fn build_filter_graph_with_font(plan: &RenderPlan, fontfile: Option<&str>) -> St
             graph.push(',');
             graph.push_str(filter);
         }
-        if plan.is_webp() {
+        if let GraphTarget::Preview(frame) = target {
+            graph.push(',');
+            graph.push_str(&preview_select(frame));
+        } else if plan.is_webp() {
             graph.push_str("[vout]");
         } else if plan.is_avif() || plan.is_mp4() {
             graph.push_str(",format=yuv420p[vout]");
@@ -1435,7 +1492,9 @@ fn build_filter_graph_with_font(plan: &RenderPlan, fontfile: Option<&str>) -> St
         }
 
         let post_chain: String = post_filters.iter().map(|filter| format!("{},", filter)).collect();
-        if plan.is_webp() {
+        if let GraphTarget::Preview(frame) = target {
+            graph_parts.push(format!("{}{}", current_stream, preview_select(frame)));
+        } else if plan.is_webp() {
             // A label-only chain ("[v_1][vout]") is rejected by FFmpeg (B6).
             graph_parts.push(format!("{}{}null[vout]", current_stream, post_chain));
         } else if plan.is_avif() || plan.is_mp4() {
@@ -1524,10 +1583,54 @@ fn get_hardware_acceleration_info() -> CommandResult<HardwareAccelerationInfo> {
     Ok(detect_hardware_acceleration(&ffmpeg_bin))
 }
 
+/// Hardware detection spawns `ffmpeg -encoders`; the result cannot change while
+/// the app runs, and export, frame extraction and frame preview must make the
+/// same `-hwaccel` decision, so it is detected once per process.
+fn cached_hardware_info() -> &'static HardwareAccelerationInfo {
+    static INFO: OnceLock<HardwareAccelerationInfo> = OnceLock::new();
+    INFO.get_or_init(|| detect_hardware_acceleration(&resolve_binary("ffmpeg")))
+}
+
+/// Hardware decoding/encoding is used unless the plan disables it or none was detected.
+fn hw_accel_enabled(plan: &RenderPlan, hw_info: &HardwareAccelerationInfo) -> bool {
+    plan.hw_accel.as_deref() != Some("disabled") && hw_info.supported
+}
+
+/// Input arguments for the source video, shared by export, frame extraction and
+/// frame preview so all three decode the same frames: `[-hwaccel auto] -ss S -t D -i input`.
+fn input_args(plan: &RenderPlan, hw_info: &HardwareAccelerationInfo) -> Vec<String> {
+    let mut args = Vec::new();
+    if hw_accel_enabled(plan, hw_info) {
+        args.extend(["-hwaccel".to_string(), "auto".to_string()]);
+    }
+    args.extend([
+        "-ss".to_string(),
+        format_secs(plan.start_secs),
+        "-t".to_string(),
+        format_secs(plan.end_secs - plan.start_secs),
+        "-i".to_string(),
+        plan.input_path.clone(),
+    ]);
+    args
+}
+
+/// Input `[1:v]` of the graph: the looped sticker PNG, when there is one.
+fn sticker_input_args(plan: &RenderPlan) -> Vec<String> {
+    match &plan.image_overlay {
+        Some(image) => vec![
+            "-loop".to_string(),
+            "1".to_string(),
+            "-i".to_string(),
+            image.path.clone(),
+        ],
+        None => Vec::new(),
+    }
+}
+
 fn build_ffmpeg_args_with_hw(plan: &RenderPlan, hw_info: &HardwareAccelerationInfo) -> Vec<String> {
     let duration = plan.end_secs - plan.start_secs;
     let filter_graph = build_filter_graph(plan);
-    let hw_enabled = plan.hw_accel.as_deref() != Some("disabled") && hw_info.supported;
+    let hw_enabled = hw_accel_enabled(plan, hw_info);
 
     let mut args = vec![
         "-hide_banner".to_string(),
@@ -1538,28 +1641,8 @@ fn build_ffmpeg_args_with_hw(plan: &RenderPlan, hw_info: &HardwareAccelerationIn
         "pipe:1".to_string(),
         "-n".to_string(),
     ];
-
-    if hw_enabled {
-        args.extend(["-hwaccel".to_string(), "auto".to_string()]);
-    }
-
-    args.extend([
-        "-ss".to_string(),
-        format_secs(plan.start_secs),
-        "-t".to_string(),
-        format_secs(duration),
-        "-i".to_string(),
-        plan.input_path.clone(),
-    ]);
-
-    if let Some(image) = &plan.image_overlay {
-        args.extend([
-            "-loop".to_string(),
-            "1".to_string(),
-            "-i".to_string(),
-            image.path.clone(),
-        ]);
-    }
+    args.extend(input_args(plan, hw_info));
+    args.extend(sticker_input_args(plan));
 
     if plan.is_mp4() {
         if let Some(bgm) = &plan.bgm_overlay {
@@ -1753,9 +1836,7 @@ fn build_ffmpeg_args_with_hw(plan: &RenderPlan, hw_info: &HardwareAccelerationIn
 }
 
 fn build_ffmpeg_args(plan: &RenderPlan) -> Vec<String> {
-    let ffmpeg_bin = resolve_binary("ffmpeg");
-    let hw_info = detect_hardware_acceleration(&ffmpeg_bin);
-    build_ffmpeg_args_with_hw(plan, &hw_info)
+    build_ffmpeg_args_with_hw(plan, cached_hardware_info())
 }
 
 fn ffmpeg_supports_filter(filter_name: &str) -> Option<bool> {
@@ -1802,6 +1883,55 @@ fn progress_seconds(line: &str) -> Option<f64> {
     Some(value / 1_000_000.0)
 }
 
+/// Number of frames written so far, from a `frame=N` line of `-progress` output.
+fn progress_frames(line: &str) -> Option<u64> {
+    line.strip_prefix("frame=")?.trim().parse::<u64>().ok()
+}
+
+/// What export progress is measured against.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ProgressBasis {
+    /// Expected number of output frames (exports with frame edits).
+    Frames(u64),
+    /// Expected output duration in seconds (exports without frame edits).
+    Seconds(f64),
+}
+
+/// Output duration relative to the selected source range for a speed preset.
+fn speed_duration_factor(video_filter: Option<&str>) -> f64 {
+    match frame_edits::speed_class(video_filter) {
+        "fast2x" => 0.5,
+        "slow05x" => 2.0,
+        _ => 1.0,
+    }
+}
+
+/// With frame edits the exact number of output frames is known (kept frames plus
+/// the extra copies of held frames); otherwise the output duration is
+/// `(end − start) × speed factor`.
+fn render_progress_basis(plan: &RenderPlan) -> ProgressBasis {
+    match &plan.frame_edits {
+        Some(edits) => {
+            let frames = frame_edits::normalize_frame_edits(edits).output_frames;
+            ProgressBasis::Frames(u64::from(frames.max(1)))
+        }
+        None => {
+            let secs = (plan.end_secs - plan.start_secs) * speed_duration_factor(plan.video_filter.as_deref());
+            ProgressBasis::Seconds(if secs.is_finite() && secs > 0.0 { secs } else { 1.0 })
+        }
+    }
+}
+
+/// Completed fraction (0..=1) reported by one `-progress` line, if the line is
+/// the one the basis is measured with.
+fn progress_fraction(line: &str, basis: ProgressBasis) -> Option<f64> {
+    let fraction = match basis {
+        ProgressBasis::Frames(total) => progress_frames(line)? as f64 / total.max(1) as f64,
+        ProgressBasis::Seconds(total) => progress_seconds(line)? / total,
+    };
+    Some(if fraction.is_finite() { fraction.clamp(0.0, 1.0) } else { 0.0 })
+}
+
 fn trim_error(message: String) -> String {
     let message = message.trim().to_string();
     if message.is_empty() {
@@ -1810,6 +1940,117 @@ fn trim_error(message: String) -> String {
     message.chars().take(260).collect()
 }
 
+/// Spawns the FFmpeg binary with piped stdout/stderr and no stdin (FFmpeg never
+/// waits for keyboard input and never touches the terminal of `tauri dev`).
+fn spawn_ffmpeg(args: &[String]) -> CommandResult<Child> {
+    let ffmpeg_bin = resolve_binary("ffmpeg");
+    new_hidden_command(&ffmpeg_bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| {
+            app_error(
+                "FFMPEG_UNAVAILABLE",
+                format!(
+                    "无法启动 ffmpeg（{}）：{}。请确保已下载 sidecar 或设置 FFMPEG_BINARY。",
+                    ffmpeg_bin.display(),
+                    error
+                ),
+            )
+        })
+}
+
+/// How a supervised FFmpeg process ended.
+#[derive(Debug)]
+enum WaitOutcome {
+    Exited(ExitStatus),
+    /// The deadline passed while the process was still running.
+    TimedOut,
+    /// The process status could not be read.
+    Unknown,
+}
+
+/// Polls the child every `poll` until it exits or `deadline` passes. The child
+/// lock is only held for each `try_wait`, so `cancel_render` can kill it.
+fn wait_for_exit(child: &Mutex<Child>, poll: Duration, deadline: Option<Instant>) -> WaitOutcome {
+    loop {
+        let status = match child.lock() {
+            Ok(mut child) => child.try_wait().map_err(|_| ()),
+            Err(_) => Err(()),
+        };
+        match status {
+            Ok(Some(status)) => return WaitOutcome::Exited(status),
+            Ok(None) => {
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    return WaitOutcome::TimedOut;
+                }
+                thread::sleep(poll);
+            }
+            Err(_) => return WaitOutcome::Unknown,
+        }
+    }
+}
+
+/// Collects the last non-empty stderr line (FFmpeg's error message with `-loglevel error`).
+fn spawn_last_line_reader(stderr: Option<ChildStderr>) -> Option<JoinHandle<String>> {
+    stderr.map(|stderr| {
+        thread::spawn(move || {
+            let mut last_line = String::new();
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if !line.trim().is_empty() {
+                    last_line = line;
+                }
+            }
+            last_line
+        })
+    })
+}
+
+fn join_last_line(reader: Option<JoinHandle<String>>) -> String {
+    reader.and_then(|reader| reader.join().ok()).unwrap_or_default()
+}
+
+/// Kills the process if it is still running and reaps it.
+fn kill_and_reap(process: &ManagedProcess) {
+    if let Ok(mut child) = process.child.lock() {
+        if let Ok(None) = child.try_wait() {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+    }
+}
+
+/// Makes a running process reachable by `cancel_render` and the exit hook.
+fn register_process(state: &RenderState, task_id: &str, process: &ManagedProcess) -> CommandResult<()> {
+    state
+        .processes
+        .lock()
+        .map_err(|_| app_error("TASK_STATE_UNAVAILABLE", "渲染任务状态暂时不可用。"))?
+        .insert(task_id.to_string(), process.clone());
+    Ok(())
+}
+
+fn unregister_process(state: &RenderState, task_id: &str) {
+    if let Ok(mut processes) = state.processes.lock() {
+        processes.remove(task_id);
+    }
+}
+
+/// Exit hook: marks every running FFmpeg process as cancelled, kills and reaps it.
+fn shutdown_processes(state: &RenderState) {
+    let processes: Vec<ManagedProcess> = match state.processes.lock() {
+        Ok(processes) => processes.values().cloned().collect(),
+        Err(poisoned) => poisoned.into_inner().values().cloned().collect(),
+    };
+    for process in processes {
+        process.cancelled.store(true, Ordering::SeqCst);
+        kill_and_reap(&process);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_render(
     app: AppHandle,
     state: RenderState,
@@ -1818,7 +2059,8 @@ fn run_render(
     stdout: Option<std::process::ChildStdout>,
     stderr: Option<std::process::ChildStderr>,
     output_path: PathBuf,
-    duration_secs: f64,
+    progress_basis: ProgressBasis,
+    graph_file: Option<TempDirGuard>,
 ) {
     let format_label = match output_path.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).as_deref() {
         Some("mp4") => "MP4 短视频",
@@ -1834,8 +2076,8 @@ fn run_render(
         let msg = rendering_msg.clone();
         thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if let Some(seconds) = progress_seconds(&line) {
-                    let progress = 6.0 + ((seconds / duration_secs).clamp(0.0, 1.0) as f32 * 88.0);
+                if let Some(fraction) = progress_fraction(&line, progress_basis) {
+                    let progress = 6.0 + (fraction as f32 * 88.0);
                     emit_progress(&app, &task_id, "rendering", progress, &msg);
                 } else if line == "progress=end" {
                     emit_progress(&app, &task_id, "finalizing", 96.0, "正在验证输出…");
@@ -1843,39 +2085,21 @@ fn run_render(
             }
         })
     });
-    let error_task = stderr.map(|stderr| {
-        thread::spawn(move || {
-            let mut last_line = String::new();
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if !line.trim().is_empty() {
-                    last_line = line;
-                }
-            }
-            last_line
-        })
-    });
+    let error_task = spawn_last_line_reader(stderr);
 
-    let status = loop {
-        let poll = match process.child.lock() {
-            Ok(mut child) => child.try_wait().map_err(|_| ()),
-            Err(_) => Err(()),
-        };
-        match poll {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => thread::sleep(Duration::from_millis(60)),
-            Err(_) => break None,
-        }
+    let status = match wait_for_exit(&process.child, Duration::from_millis(60), None) {
+        WaitOutcome::Exited(status) => Some(status),
+        WaitOutcome::TimedOut | WaitOutcome::Unknown => None,
     };
+    // FFmpeg has exited (or cannot be observed any more): the graph file is no
+    // longer open on any branch below, so it can be deleted now (also on Windows).
+    drop(graph_file);
 
     if let Some(progress_task) = progress_task {
         let _ = progress_task.join();
     }
-    let error_message = error_task
-        .and_then(|error_task| error_task.join().ok())
-        .unwrap_or_default();
-    if let Ok(mut processes) = state.processes.lock() {
-        processes.remove(&task_id);
-    }
+    let error_message = join_last_line(error_task);
+    unregister_process(&state, &task_id);
 
     if process.cancelled.load(Ordering::SeqCst) {
         let _ = app.emit(
@@ -1977,38 +2201,28 @@ fn render_gif(
             "当前 FFmpeg 构建不包含 drawtext，请换用带 libfreetype 的 FFmpeg。",
         ));
     }
-    let args = build_ffmpeg_args(&plan);
-    let ffmpeg_bin = resolve_binary("ffmpeg");
-    let mut child = new_hidden_command(&ffmpeg_bin)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| {
-            app_error(
-                "FFMPEG_UNAVAILABLE",
-                format!(
-                    "无法启动 ffmpeg（{}）：{}。请确保已下载 sidecar 或设置 FFMPEG_BINARY。",
-                    ffmpeg_bin.display(),
-                    error
-                ),
-            )
-        })?;
+    // The task id exists before anything is spawned: it names the graph file.
+    let task_id = task_id();
+    let mut args = build_ffmpeg_args(&plan);
+    // Long graphs (and every graph with frame edits) go through
+    // `-/filter_complex <file>`; the guard deletes the file after FFmpeg exits,
+    // or right away when anything below fails before the render thread owns it.
+    let graph_file = frames::use_graph_file_if_needed(&mut args, plan.frame_edits.is_some(), &task_id)?;
+    let mut child = spawn_ffmpeg(&args)?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let process = ManagedProcess {
         child: Arc::new(Mutex::new(child)),
         cancelled: Arc::new(AtomicBool::new(false)),
     };
-    let task_id = task_id();
     let output_path = PathBuf::from(&plan.output_path);
-    let duration_secs = plan.end_secs - plan.start_secs;
-    state
-        .inner()
-        .processes
-        .lock()
-        .map_err(|_| app_error("TASK_STATE_UNAVAILABLE", "渲染任务状态暂时不可用。"))?
-        .insert(task_id.clone(), process.clone());
+    let progress_basis = render_progress_basis(&plan);
+    if let Err(error) = register_process(state.inner(), &task_id, &process) {
+        // Never leave an FFmpeg process running that nothing can cancel.
+        kill_and_reap(&process);
+        let _ = fs::remove_file(&output_path);
+        return Err(error);
+    }
 
     emit_progress(&app, &task_id, "starting", 2.0, "正在启动 FFmpeg…");
     let render_state = state.inner().clone();
@@ -2023,7 +2237,8 @@ fn render_gif(
             stdout,
             stderr,
             output_path,
-            duration_secs,
+            progress_basis,
+            graph_file,
         );
     });
 
@@ -2374,6 +2589,16 @@ pub fn run() {
         .manage(RenderState::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .setup(|_app| {
+            // Remove temp directories left behind by instances that are no
+            // longer running; off the main thread so startup is not delayed.
+            thread::spawn(|| match frames::sweep_stale_instances() {
+                Ok(0) => {}
+                Ok(removed) => eprintln!("[meme-studio] removed {removed} stale temp instance dir(s)"),
+                Err(error) => eprintln!("[meme-studio] temp sweep failed: {error}"),
+            });
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             greet,
             get_app_info,
@@ -2385,10 +2610,21 @@ pub fn run() {
             get_builtin_stickers,
             get_builtin_sfx,
             get_hardware_acceleration_info,
-            extract_video_frame
+            extract_video_frame,
+            frames::extract_frames,
+            frames::release_frames,
+            frames::render_frame_preview
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                // Kill every FFmpeg child (renders, extractions, previews) and
+                // only then delete this instance's temp root.
+                shutdown_processes(app.state::<RenderState>().inner());
+                frames::cleanup_instance_root();
+            }
+        });
 }
 
 #[cfg(test)]

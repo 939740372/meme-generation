@@ -250,13 +250,30 @@ pub(crate) fn speed_class(video_filter: Option<&str>) -> &'static str {
 
 /// Rate at which frames are sampled from the source video (design §4.2):
 /// `fps / 2` for fast2x, otherwise `fps`.
-#[allow(dead_code)] // used by frame extraction (frames.rs, next stage)
 pub(crate) fn sample_fps(fps: u32, video_filter: Option<&str>) -> f64 {
     if speed_class(video_filter) == "fast2x" {
         f64::from(fps) / 2.0
     } else {
         f64::from(fps)
     }
+}
+
+/// Expected number of frames in a frame set (design §4.2):
+/// `max(1, round((end − start) × sampleFps))`. Only used for the up-front
+/// `TOO_MANY_FRAMES` check and as a progress basis; the extracted file count
+/// is authoritative.
+pub(crate) fn estimate_frame_count(start_secs: f64, end_secs: f64, sample_fps: f64) -> u32 {
+    let estimate = ((end_secs - start_secs) * sample_fps).round();
+    if estimate.is_finite() && estimate >= 1.0 {
+        estimate.min(f64::from(u32::MAX)) as u32
+    } else {
+        1
+    }
+}
+
+/// Source time of frame `k` in milliseconds: `round((start + k / sampleFps) × 1000)`.
+pub(crate) fn frame_source_ms(start_secs: f64, k: u32, sample_fps: f64) -> i64 {
+    secs_to_ms(start_secs + f64::from(k) / sample_fps)
 }
 
 /// PTS multiplier M of the timing chain: 2 for slow05x (frames already sit on
