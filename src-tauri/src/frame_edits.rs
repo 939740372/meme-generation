@@ -27,6 +27,8 @@ pub(crate) const MAX_OUTPUT_FRAMES: u32 = 3600;
 /// Allowed `FrameHold::repeat` values (total number of times the frame is shown).
 pub(crate) const MIN_HOLD_REPEAT: u32 = 2;
 pub(crate) const MAX_HOLD_REPEAT: u32 = 60;
+/// Upper bound on FFmpeg split/concat segments for arbitrary `frame_sequence` edits.
+pub(crate) const MAX_SEQUENCE_SEGMENTS: usize = 192;
 
 /// Per-frame colour effects (design §4.6) in canonical graph order.
 const FRAME_EFFECTS: [(&str, &str); 4] = [
@@ -81,6 +83,11 @@ pub(crate) struct FrameEdits {
     pub(crate) skipped_frames: Vec<u32>,
     #[serde(default)]
     pub(crate) holds: Vec<FrameHold>,
+    /// Optional explicit output sequence of source-frame indices (in pre-reverse order).
+    /// When present, overrides `skipped_frames` and `holds` and supports arbitrary
+    /// deletion, duplication/paste at any position, and reordering.
+    #[serde(default)]
+    pub(crate) frame_sequence: Option<Vec<u32>>,
 }
 
 /// Frames sharing one identical adjustment override.
@@ -128,13 +135,19 @@ pub(crate) struct NormalizedFrameEdits {
     pub(crate) holds: Vec<NormalizedHold>,
     /// Frames left after skipping.
     pub(crate) kept_frames: u32,
-    /// Frames in the output: kept + Σ(repeat − 1).
+    /// Frames in the output: kept + Σ(repeat − 1), or `frame_sequence.len()`.
     pub(crate) output_frames: u32,
+    /// Explicit source-frame sequence when the user deleted/copied/reordered slots on the filmstrip.
+    pub(crate) frame_sequence: Option<Vec<u32>>,
 }
 
 impl NormalizedFrameEdits {
-    /// Skip/hold chain for this edit set (see `timing_chain`).
+    /// Timing chain for this edit set: explicit `frame_sequence` when present,
+    /// otherwise legacy skip/hold timing chain.
     pub(crate) fn timing_chain(&self, fps: u32, m: u32) -> Option<String> {
+        if let Some(seq) = &self.frame_sequence {
+            return sequence_timing_chain(fps, m, self.frame_count, seq);
+        }
         let holds: Vec<(u32, u32)> = self.holds.iter().map(|hold| (hold.frame, hold.repeat)).collect();
         timing_chain(fps, m, self.frame_count, &self.skipped, &holds)
     }
@@ -521,6 +534,111 @@ pub(crate) fn timing_chain(
     build_timing_chain(fps, m, kept_frames, &merge_runs(&skipped), &holds)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SeqSegment {
+    /// Strictly increasing source-frame indices merged into inclusive runs.
+    Increasing(Vec<(u32, u32)>),
+    /// Consecutive identical copies of one source frame (`count >= 2`).
+    Repeat { frame: u32, count: u32 },
+}
+
+/// Decomposes an arbitrary output sequence of source frame indices into minimal
+/// strictly-increasing and consecutive-repeat segments so FFmpeg uses the fewest
+/// `split`/`concat` branches possible.
+fn segment_sequence(seq: &[u32]) -> Vec<SeqSegment> {
+    let mut segments: Vec<SeqSegment> = Vec::new();
+    let mut i = 0;
+    while i < seq.len() {
+        let mut j = i + 1;
+        while j < seq.len() && seq[j] == seq[i] {
+            j += 1;
+        }
+        if j - i >= 2 {
+            segments.push(SeqSegment::Repeat {
+                frame: seq[i],
+                count: (j - i) as u32,
+            });
+            i = j;
+            continue;
+        }
+        let mut inc = vec![seq[i]];
+        let mut k = i + 1;
+        while k < seq.len() && seq[k] > *inc.last().expect("non-empty") {
+            if k + 1 < seq.len() && seq[k + 1] == seq[k] {
+                break;
+            }
+            inc.push(seq[k]);
+            k += 1;
+        }
+        segments.push(SeqSegment::Increasing(merge_runs(&inc)));
+        i = k;
+    }
+    segments
+}
+
+/// Builds an FFmpeg filter chain that reassembles frames in the exact order of
+/// `seq` (each element is a 0-based source-order frame index in `0..frame_count`).
+/// Returns `None` when `seq` is the unmodified identity `0..frame_count`.
+pub(crate) fn sequence_timing_chain(
+    fps: u32,
+    m: u32,
+    frame_count: u32,
+    seq: &[u32],
+) -> Option<String> {
+    if seq.is_empty() {
+        return None;
+    }
+    if seq.len() == frame_count as usize && seq.iter().enumerate().all(|(idx, &f)| f == idx as u32) {
+        return None;
+    }
+    let m = m.max(1);
+    let out_pts = if m == 1 {
+        "setpts=N".to_string()
+    } else {
+        format!("setpts=N*{m}")
+    };
+    let out_fps = if m == 1 {
+        format!("fps={fps}")
+    } else {
+        format!("fps={fps}/{m}")
+    };
+
+    let segments = segment_sequence(seq);
+    if segments.len() == 1 {
+        return Some(match &segments[0] {
+            SeqSegment::Increasing(runs) => {
+                format!("select={},settb=1/{fps},{out_pts},{out_fps}", enable_expr(runs))
+            }
+            SeqSegment::Repeat { frame, count } => format!(
+                "select='eq(n,{frame})',loop=loop={}:size=1:start=0,settb=1/{fps},{out_pts},{out_fps}",
+                count - 1
+            ),
+        });
+    }
+
+    let k = segments.len();
+    let split_outs: String = (0..k).map(|i| format!("[seq_in_{i}]")).collect();
+    let mut parts = Vec::with_capacity(k + 2);
+    parts.push(format!("split={k}{split_outs}"));
+    for (i, seg) in segments.iter().enumerate() {
+        let body = match seg {
+            SeqSegment::Increasing(runs) => {
+                format!("select={},settb=1/{fps},setpts=N,fps={fps}", enable_expr(runs))
+            }
+            SeqSegment::Repeat { frame, count } => format!(
+                "select='eq(n,{frame})',loop=loop={}:size=1:start=0,settb=1/{fps},setpts=N,fps={fps}",
+                count - 1
+            ),
+        };
+        parts.push(format!("[seq_in_{i}]{body}[seq_{i}]"));
+    }
+    let concat_ins: String = (0..k).map(|i| format!("[seq_{i}]")).collect();
+    parts.push(format!(
+        "{concat_ins}concat=n={k}:v=1:a=0,settb=1/{fps},{out_pts},{out_fps}"
+    ));
+    Some(parts.join(";"))
+}
+
 /// Adjustments with neutral values removed, so equivalent overrides share a group.
 fn canonical_adjustments(adj: &ImageAdjustments) -> ImageAdjustments {
     ImageAdjustments {
@@ -575,10 +693,22 @@ pub(crate) fn normalize_frame_edits(edits: &FrameEdits) -> NormalizedFrameEdits 
         &skipped,
         frame_count,
     );
-    let kept_frames = frame_count - skipped.len() as u32;
-    let output_frames = holds.iter().fold(kept_frames, |total, hold| {
-        total.saturating_add(hold.repeat - 1)
+    let frame_sequence: Option<Vec<u32>> = edits.frame_sequence.as_ref().map(|seq| {
+        seq.iter()
+            .copied()
+            .filter(|&frame| frame < frame_count)
+            .collect()
     });
+    let (kept_frames, output_frames) = if let Some(seq) = &frame_sequence {
+        let len = seq.len().min(u32::MAX as usize) as u32;
+        (len, len)
+    } else {
+        let kept = frame_count - skipped.len() as u32;
+        let out = holds.iter().fold(kept, |total, hold| {
+            total.saturating_add(hold.repeat - 1)
+        });
+        (kept, out)
+    };
 
     NormalizedFrameEdits {
         frame_count,
@@ -604,6 +734,7 @@ pub(crate) fn normalize_frame_edits(edits: &FrameEdits) -> NormalizedFrameEdits 
         holds,
         kept_frames,
         output_frames,
+        frame_sequence,
     }
 }
 
@@ -707,7 +838,30 @@ pub(crate) fn validate_frame_edits(
         }
     }
 
-    if skipped.len() >= frame_count as usize {
+    if let Some(seq) = &edits.frame_sequence {
+        if seq.is_empty() {
+            return Err(app_error(
+                "ALL_FRAMES_SKIPPED",
+                "至少需要保留 1 帧，不能删除全部帧。",
+            ));
+        }
+        if seq.len() > MAX_OUTPUT_FRAMES as usize {
+            return Err(invalid(format!(
+                "导出总帧数 {} 超过上限 {MAX_OUTPUT_FRAMES}，请减少复制帧数量。",
+                seq.len()
+            )));
+        }
+        for &frame in seq {
+            check_frame(frame)?;
+        }
+        let segments = segment_sequence(seq);
+        if segments.len() > MAX_SEQUENCE_SEGMENTS {
+            return Err(invalid(format!(
+                "帧序列重排段数（{}）超过上限 {MAX_SEQUENCE_SEGMENTS}，请减少零散重排。",
+                segments.len()
+            )));
+        }
+    } else if skipped.len() >= frame_count as usize {
         return Err(app_error(
             "ALL_FRAMES_SKIPPED",
             "至少需要保留 1 帧，不能跳过全部帧。",
@@ -1114,6 +1268,7 @@ mod tests {
                     repeat: 4,
                 },
             ],
+            frame_sequence: None,
         };
         let normalized = normalize_frame_edits(&edits);
         assert_eq!(normalized.frame_count, 20);
@@ -1605,6 +1760,72 @@ mod tests {
             minimal.overrides.is_empty()
                 && minimal.skipped_frames.is_empty()
                 && minimal.holds.is_empty()
+                && minimal.frame_sequence.is_none()
         );
+    }
+
+    #[test]
+    fn segments_and_builds_sequence_timing_chain() {
+        // Identity returns None (no overhead).
+        assert_eq!(sequence_timing_chain(10, 1, 4, &[0, 1, 2, 3]), None);
+
+        // Deleting scattered frames needs only 1 Increasing segment (no split/concat).
+        let deleted = sequence_timing_chain(10, 1, 6, &[0, 2, 4, 5]).expect("chain");
+        assert!(!deleted.contains("split="));
+        assert!(!deleted.contains("concat="));
+        assert!(deleted.contains("select='between(n,0,0)+between(n,2,2)+between(n,4,5)'"));
+
+        // Repeating one frame 3 times needs 1 Repeat segment with loop=2.
+        let repeated = sequence_timing_chain(12, 1, 5, &[2, 2, 2]).expect("chain");
+        assert!(!repeated.contains("split="));
+        assert!(repeated.contains("select='eq(n,2)',loop=loop=2:size=1:start=0"));
+
+        // Copying [1, 2] after frame 3 produces 2 Increasing segments ([0..3] and [1,2,4,5]).
+        let pasted = sequence_timing_chain(10, 1, 6, &[0, 1, 2, 3, 1, 2, 4, 5]).expect("chain");
+        assert!(pasted.starts_with("split=2[seq_in_0][seq_in_1];"));
+        assert!(pasted.contains("concat=n=2:v=1:a=0,settb=1/10,setpts=N,fps=10"));
+
+        // Slow05x multiplier m = 2 applies to the final output timestamps/fps.
+        let slow = sequence_timing_chain(10, 2, 4, &[3, 0, 1]).expect("chain");
+        assert!(slow.ends_with("concat=n=2:v=1:a=0,settb=1/10,setpts=N*2,fps=10/2"));
+    }
+
+    #[test]
+    fn validates_frame_sequence_bounds_and_rejects_empty_or_oob() {
+        let input = TempInput::new(64);
+        let plan = RenderPlan {
+            input_path: input.path(),
+            start_secs: 0.0,
+            end_secs: 1.0,
+            fps: 10,
+            ..Default::default()
+        };
+        let sig = plan_frame_signature(&plan, 10).expect("sig");
+
+        let ok = FrameEdits {
+            frame_count: 10,
+            signature: sig.clone(),
+            frame_sequence: Some(vec![0, 1, 5, 5, 2, 3]),
+            ..Default::default()
+        };
+        let norm = validate_frame_edits(&ok, &plan, &[]).expect("valid sequence");
+        assert_eq!(norm.output_frames, 6);
+        assert_eq!(norm.kept_frames, 6);
+
+        let empty = FrameEdits {
+            frame_count: 10,
+            signature: sig.clone(),
+            frame_sequence: Some(vec![]),
+            ..Default::default()
+        };
+        assert_eq!(validate_frame_edits(&empty, &plan, &[]).unwrap_err().code, "ALL_FRAMES_SKIPPED");
+
+        let oob = FrameEdits {
+            frame_count: 10,
+            signature: sig,
+            frame_sequence: Some(vec![0, 10]),
+            ..Default::default()
+        };
+        assert_eq!(validate_frame_edits(&oob, &plan, &[]).unwrap_err().code, "INVALID_FRAME_EDITS");
     }
 }

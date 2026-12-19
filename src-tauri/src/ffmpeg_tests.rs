@@ -1944,3 +1944,54 @@ fn quality_level_controls_gif_and_webp_file_size() {
         "expected low-quality WebP ({webp_low_bytes} B) < high-quality WebP ({webp_high_bytes} B)"
     );
 }
+
+/// Real FFmpeg verification for filmstrip `frame_sequence` operations:
+/// deleting frames, copying a batch of frames to another position, duplicating
+/// a single frame, reordering frames, and combining with per-frame invert effect
+/// and GIF export.
+#[test]
+fn frame_sequence_deletes_copies_pastes_and_reorders_exact_frames() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let clip = Clip::new("frame-sequence");
+    let root = clip.root();
+    let base_plan = clip.plan("gif", None);
+    let extracted = frames::run_extract_frames(&clip.state, base_plan.clone(), "seq-extract", &root, &|_, _| {})
+        .expect("extract frames");
+    let n = extracted.frame_count;
+    assert!(n >= 12, "expected at least 12 frames, got {n}");
+
+    // Read reference frame lumas from an unmodified export.
+    let ref_frames = export_frames(&base_plan);
+    let ref_luma = |k: usize| mean(&ref_frames[k]).round() as u8;
+
+    // Sequence: move frame 10 to front, keep 0..2, copy [4, 5] twice (batch copy + paste),
+    // repeat frame 7 three times, skip everything else, end with frame 11.
+    let seq: Vec<u32> = vec![10, 0, 1, 2, 4, 5, 4, 5, 7, 7, 7, 11];
+    let edited_plan = RenderPlan {
+        output_path: clip.path("seq-out.gif").to_string_lossy().to_string(),
+        frame_edits: Some(FrameEdits {
+            frame_count: n,
+            signature: extracted.signature.clone(),
+            overrides: vec![],
+            skipped_frames: vec![],
+            holds: vec![],
+            frame_sequence: Some(seq.clone()),
+        }),
+        ..base_plan.clone()
+    };
+
+    // Verify exact frame-by-frame luma order from the export graph.
+    let actual_frames = export_frames(&edited_plan);
+    let actual_lumas: Vec<u8> = actual_frames.iter().map(|f| mean(f).round() as u8).collect();
+    let expected_lumas: Vec<u8> = seq.iter().map(|&k| ref_luma(k as usize)).collect();
+    assert_lumas(&actual_lumas, &expected_lumas, 3, "frame_sequence graph order");
+
+    // Verify full GIF export succeeds and writes the exact frame count (12 frames).
+    let out_gif = export(&clip, edited_plan);
+    assert!(out_gif.exists());
+    let gif_lumas = lumas(&out_gif);
+    assert_eq!(gif_lumas.len(), seq.len(), "exported GIF frame count");
+    assert_lumas(&gif_lumas, &expected_lumas, 6, "exported GIF frame_sequence order");
+}

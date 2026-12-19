@@ -17,12 +17,18 @@
 // 只导入控件库中的纯 TS 模块（不依赖任何 .vue 文件）。
 import { hasDismissLayer } from "@/components/ui/usePopover";
 import {
+  copySelectedSlots,
+  deleteSelectedSlots,
+  duplicateSelectedSlots,
   frameMode,
   goToFirstFrame,
   goToLastFrame,
   handleFrameEscape,
+  pasteClipboardSlots,
+  selectAllSlots,
   stepFrame,
   toggleFramePlayback,
+  undoSequenceEdit,
 } from "./frames";
 import { media } from "./media";
 import { togglePlayPreview } from "./playback";
@@ -182,16 +188,56 @@ function handleFrameNavigationCapture(e: KeyboardEvent): void {
   navigateFrames(e);
 }
 
-/** 逐帧模式的导航与 Esc（冒泡阶段）；返回是否已处理该按键。 */
+/** 逐帧模式的导航、帧操作快捷键与 Esc（冒泡阶段）；返回是否已处理该按键。 */
 function handleFrameKeydown(e: KeyboardEvent): boolean {
+  const target = getKeyTarget(e);
+  if (isEditingTarget(target) || hasDismissLayer()) return false;
+
+  const mod = e.metaKey || e.ctrlKey;
+  if (mod && !e.altKey) {
+    const key = e.key.toLowerCase();
+    if (key === "c" && !e.shiftKey) {
+      e.preventDefault();
+      copySelectedSlots();
+      return true;
+    }
+    if (key === "v" && !e.shiftKey) {
+      e.preventDefault();
+      pasteClipboardSlots("after");
+      return true;
+    }
+    if (key === "d" && !e.shiftKey) {
+      e.preventDefault();
+      duplicateSelectedSlots();
+      return true;
+    }
+    if (key === "z" && !e.shiftKey) {
+      if (undoSequenceEdit()) {
+        e.preventDefault();
+        return true;
+      }
+      return false;
+    }
+    if (key === "a" && !e.shiftKey) {
+      e.preventDefault();
+      selectAllSlots();
+      return true;
+    }
+    return false;
+  }
+
   if (e.altKey || e.ctrlKey || e.metaKey) return false;
+  if ((e.key === "Delete" || e.key === "Backspace") && !e.shiftKey) {
+    e.preventDefault();
+    deleteSelectedSlots();
+    return true;
+  }
   if (e.key === "Escape") {
-    if (isEditingTarget(getKeyTarget(e)) || hasDismissLayer() || !handleFrameEscape()) return false;
+    if (!handleFrameEscape()) return false;
     e.preventDefault();
     return true;
   }
   if (!isFrameNavigationKey(e)) return false;
-  if (isEditingTarget(getKeyTarget(e)) || hasDismissLayer()) return false;
   e.preventDefault();
   navigateFrames(e);
   return true;
