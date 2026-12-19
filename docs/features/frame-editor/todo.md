@@ -1,6 +1,6 @@
 # 细化 TODO：逐帧预览与精修 (frame-editor)
 
-- 状态：ready-to-merge
+- 状态：merged
 - Feature slug：frame-editor
 - 分支：feature/frame-editor
 - 负责人：Claude (AI pair programmer)
@@ -95,4 +95,4 @@
 - [x] 同步根目录 TODO.md
 - [x] 检查敏感文件、用户媒体和生成物未进入提交
 - [x] 确认工作区和 diff 范围清晰
-- [ ] 推送与 PR 需用户确认（先合并 modern-desktop-ui，再 rebase 本分支）
+- [x] 推送与 PR：#4（modern-desktop-ui）合并后 rebase，本分支经 #5 合并到 main（2026-12-19）

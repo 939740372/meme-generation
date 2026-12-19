@@ -1,6 +1,6 @@
 # 详细实现文档：逐帧预览与精修 (frame-editor)
 
-- 状态：ready-to-merge
+- 状态：merged
 - Feature slug：frame-editor
 - 分支：feature/frame-editor（基于 feature/modern-desktop-ui 堆叠，见 §3.1）
 - 负责人：Claude (AI pair programmer)
