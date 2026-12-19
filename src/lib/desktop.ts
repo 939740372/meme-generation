@@ -119,6 +119,8 @@ export interface RenderPlan {
   outputWidth: number;
   fps: number;
   quality?: "low" | "medium" | "high";
+  /** 可选精细压缩画质（10~100）；缺省时按 quality 三档编码。 */
+  qualityLevel?: number;
   textOverlay: TextOverlay | null;
   textLayers?: TextOverlay[] | null;
   imageOverlay: ImageOverlay | null;

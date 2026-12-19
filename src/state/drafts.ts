@@ -19,6 +19,7 @@ import {
 } from "./effects";
 import {
   currentQuality,
+  customQualityLevel,
   defaultOutputPath,
   exportFormat,
   fps,
@@ -98,6 +99,7 @@ export function buildCurrentDraft(): StudioDraft {
     outputWidth: Number(outputWidth.value),
     fps: Number(fps.value),
     quality: currentQuality.value,
+    ...(customQualityLevel.value !== null ? { qualityLevel: customQualityLevel.value } : {}),
     format: exportFormat.value,
     includeAudio: includeAudio.value,
     hwAccel: hwAccelPolicy.value,
@@ -200,6 +202,10 @@ export async function restoreDraftIfAvailable(): Promise<void> {
         outputWidth.value = draft.outputWidth;
         fps.value = draft.fps;
         currentQuality.value = draft.quality;
+        customQualityLevel.value =
+          typeof draft.qualityLevel === "number" && Number.isFinite(draft.qualityLevel)
+            ? Math.min(100, Math.max(10, Math.round(draft.qualityLevel)))
+            : null;
         exportFormat.value = draft.format;
         if (draft.includeAudio !== undefined) {
           includeAudio.value = draft.includeAudio;
@@ -328,6 +334,7 @@ export function installDraftAutosave(): void {
       outputWidth,
       fps,
       currentQuality,
+      customQualityLevel,
       exportFormat,
       includeAudio,
       hwAccelPolicy,

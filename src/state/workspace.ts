@@ -35,6 +35,7 @@ import {
 import {
   applyPreset,
   currentQuality,
+  customQualityLevel,
   defaultOutputPath,
   ensureFormatExtension,
   exportFormat,
@@ -291,6 +292,7 @@ export function buildRenderPlan(): RenderPlan {
     outputWidth: Number(outputWidth.value),
     fps: Number(fps.value),
     quality: currentQuality.value,
+    ...(customQualityLevel.value !== null ? { qualityLevel: customQualityLevel.value } : {}),
     videoFilter: currentVideoFilter.value !== "none" ? currentVideoFilter.value : undefined,
     imageAdjustments: hasActiveAdjustments.value
       ? {
@@ -435,6 +437,7 @@ export function resetWorkspace(): void {
   outputWidth.value = 480;
   fps.value = 12;
   currentQuality.value = "medium";
+  customQualityLevel.value = null;
   selectedPresetId.value = "custom";
   exportFormat.value = "gif";
   includeAudio.value = true;

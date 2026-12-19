@@ -14,6 +14,7 @@ import { crop, useCrop } from "./crop";
 import { currentVideoFilter, imageAdjustments, resetImageAdjustments } from "./effects";
 import {
   currentQuality,
+  customQualityLevel,
   exportFormat,
   fps,
   hwAccelPolicy,
@@ -101,6 +102,10 @@ export async function loadHistoryPlan(record: ExportRecord): Promise<void> {
   outputWidth.value = p.outputWidth;
   fps.value = p.fps;
   currentQuality.value = p.quality ?? "medium";
+  customQualityLevel.value =
+    typeof p.qualityLevel === "number" && Number.isFinite(p.qualityLevel)
+      ? Math.min(100, Math.max(10, Math.round(p.qualityLevel)))
+      : null;
   onManualParameterChange();
 
   if (p.crop) {
