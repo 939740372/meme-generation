@@ -73,6 +73,7 @@
 - [x] 逐帧预览与精修（抽取真实输出帧、胶片条逐帧切换与播放；按帧/区间加文字、单独调整画质与特效、删除与定格帧；单帧 FFmpeg 精确渲染；导出完整应用逐帧修改，尺寸与裁切保持全局统一；顺带修复 2x 提速丢帧、GIF 末帧颜色丢失、drawtext 特殊字符转义等缺陷，详见 docs/features/frame-editor/）
 - [x] 通用文件导入（支持静态图片 PNG/JPG/WebP/BMP 与动图 GIF/WebP/APNG/AVIF，图片与动图导入直入逐帧模式、视频保持剪辑模式）与统一品牌图标（桌面安装包图标与顶栏左上角同源原创图标，详见 docs/features/file-import-and-brand-icon/）
 - [x] 窗口拖入文件直接加载（基于 Tauri 2 原生 `onDragDropEvent`，全窗口拖拽反馈浮层，支持视频/图片/GIF/WebP 拖入自动路由编辑模式与忙碌态/非法格式保护，详见 docs/features/drag-drop-file-import/）
+- [x] 导出压缩画质控制（导出面板新增三档快捷切换与 10%~100% 精细画质滑块，逐帧模式免锁定，覆盖 GIF 调色板色数/抖动、WebP 质量、AVIF/MP4 CRF 与硬件编码质量，详见 docs/features/export-compression-quality/）
 
 ## 暂不纳入当前范围
 
