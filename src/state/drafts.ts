@@ -2,9 +2,11 @@
 import { computed, watch } from "vue";
 import type { VideoFilterKey } from "@/lib/catalog";
 import { probeMedia, readFileAsDataUrl } from "@/lib/desktop";
+import { normalizeSpan } from "@/lib/frameMath";
 import {
   loadDraftFromStorage,
   saveDraftToStorage,
+  type CanvasTextLayer,
   type StudioDraft,
 } from "@/lib/templates";
 import { bgmName, bgmOverlay, bgmPath, bgmVolume, origAudioVolume } from "./audio";
@@ -26,6 +28,7 @@ import {
   outputWidth,
   selectedPresetId,
 } from "./exportSettings";
+import { frameEditsBySource, frameEditsForDraft, restoreFrameEditsFromDraft } from "./frames";
 import { inputPath, media } from "./media";
 import { setupVideoPreview } from "./playback";
 import { errorMessage, restoreGuard, status, statusMessage } from "./session";
@@ -55,6 +58,30 @@ import { showToast } from "./ui";
 
 // 草稿自动暂存与恢复
 let draftAutoSaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** 草稿中的图层：补齐旧草稿缺少的字段；逐帧显示范围（frameSpan）无效时丢弃。 */
+function restoredDraftLayer(l: CanvasTextLayer): CanvasTextLayer {
+  const layer: CanvasTextLayer = {
+    ...l,
+    rotation: l.rotation ?? 0,
+    arcRadius: l.arcRadius ?? 0,
+    isItalic: Boolean(l.isItalic),
+    shadowOffset: l.shadowOffset ?? 0,
+    shadowColor: l.shadowColor ?? "#000000",
+  };
+  const span: unknown = l.frameSpan;
+  if (
+    span &&
+    typeof span === "object" &&
+    Number.isFinite((span as { startMs?: unknown }).startMs) &&
+    Number.isFinite((span as { endMs?: unknown }).endMs)
+  ) {
+    layer.frameSpan = normalizeSpan(span as { startMs: number; endMs: number });
+  } else {
+    delete layer.frameSpan;
+  }
+  return layer;
+}
 
 export function buildCurrentDraft(): StudioDraft {
   return {
@@ -112,6 +139,7 @@ export function buildCurrentDraft(): StudioDraft {
     bgmOverlay: bgmOverlay.value,
     sourceWidth: media.value?.width,
     sourceHeight: media.value?.height,
+    frameEditsBySource: frameEditsForDraft(),
   };
 }
 
@@ -203,14 +231,7 @@ export async function restoreDraftIfAvailable(): Promise<void> {
         selectedPresetId.value = draft.selectedPresetId;
         useText.value = draft.useText;
         if (draft.textLayers && draft.textLayers.length > 0) {
-          textLayers.value = draft.textLayers.map((l) => ({
-            ...l,
-            rotation: l.rotation ?? 0,
-            arcRadius: l.arcRadius ?? 0,
-            isItalic: Boolean(l.isItalic),
-            shadowOffset: l.shadowOffset ?? 0,
-            shadowColor: l.shadowColor ?? "#000000",
-          }));
+          textLayers.value = draft.textLayers.map(restoredDraftLayer);
           activeLayerId.value = draft.activeLayerId || draft.textLayers[0].id;
         } else if (draft.text) {
           textLayers.value = [
@@ -236,6 +257,8 @@ export async function restoreDraftIfAvailable(): Promise<void> {
           ];
           activeLayerId.value = "layer-1";
         }
+        // 逐帧修改以源时间为键，与视频文件绑定：只在视频成功恢复时恢复（旧草稿没有该字段时为空）
+        restoreFrameEditsFromDraft(draft.frameEditsBySource);
         useImage.value = draft.useImage;
         imagePath.value = draft.imagePath;
         imageX.value = draft.imageX;
@@ -253,14 +276,7 @@ export async function restoreDraftIfAvailable(): Promise<void> {
         errorMessage.value = "上次编辑的视频文件已移动或无法访问，已恢复排版参数。";
         useText.value = draft.useText;
         if (draft.textLayers && draft.textLayers.length > 0) {
-          textLayers.value = draft.textLayers.map((l) => ({
-            ...l,
-            rotation: l.rotation ?? 0,
-            arcRadius: l.arcRadius ?? 0,
-            isItalic: Boolean(l.isItalic),
-            shadowOffset: l.shadowOffset ?? 0,
-            shadowColor: l.shadowColor ?? "#000000",
-          }));
+          textLayers.value = draft.textLayers.map(restoredDraftLayer);
           activeLayerId.value = draft.activeLayerId || draft.textLayers[0].id;
         } else if (draft.text) {
           textLayers.value = [
@@ -351,6 +367,14 @@ export function installDraftAutosave(): void {
 
   watch(
     imageAdjustments,
+    () => {
+      queueDraftSave();
+    },
+    { deep: true },
+  );
+
+  watch(
+    frameEditsBySource,
     () => {
       queueDraftSave();
     },

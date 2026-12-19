@@ -2,12 +2,15 @@
 // 检查器 · 文字分栏（原 App.vue R9，L3719–3926）：字幕总开关与模板入口、多文字图层、台词与外观、
 // 高级变形与阴影、精确坐标。不接收 props、不发出事件，直接读写 @/state 中的模块级状态（唯一数据源）。
 // 是否渲染本分栏（activeInspectorTab === 'text'）由 InspectorPanel 决定。
+// 逐帧文字（frame-editor design §2.1）：当前图层的“显示范围”[全部帧 | 指定帧]，图层行上的范围徽标“9–11”。
+// 帧号一律是显示序号（1 起，倒放预设下反向），换算与钳制由 state/frames.ts 完成。
 import { computed, useId } from "vue";
 import {
   BookmarkPlus,
   Crosshair,
   Eye,
   EyeOff,
+  GalleryHorizontalEnd,
   Info,
   Italic,
   Layers,
@@ -16,7 +19,9 @@ import {
   Plus,
   RotateCcw,
   Sparkles,
+  SquareDashedMousePointer,
   Trash2,
+  TriangleAlert,
   Type,
 } from "@lucide/vue";
 import {
@@ -27,18 +32,34 @@ import {
   UiIconButton,
   UiNumberField,
   UiSection,
+  UiSegmented,
   UiSlider,
   UiSwitch,
   UiTextField,
   vTooltip,
+  type UiSegmentedOption,
 } from "@/components/ui";
+import type { CanvasTextLayer } from "@/lib/templates";
 import {
+  activeLayer,
   activeLayerId,
   addTextLayer,
+  formatFrameTime,
+  frameCount,
+  frameMode,
+  frameTiming,
   hasAdvancedTextActive,
+  layerFrameNumbers,
+  MAX_TEXT_LAYERS,
+  media,
   openSaveTemplateModal,
   openTemplatesDrawer,
+  outOfRangeTextLayerCount,
   removeTextLayer,
+  selectionInfo,
+  setLayerAllFrames,
+  setLayerFrameNumbers,
+  setLayerFrameSpanToSelection,
   setRotationPreset,
   showAdvancedText,
   showExactTextCoords,
@@ -109,6 +130,101 @@ function formatArc(value: number): string {
 function formatPercent(value: number): string {
   return `${Math.round(value * 100)}%`;
 }
+
+/* ---------- 逐帧文字：显示范围 ---------- */
+
+type RangeMode = "all" | "frames";
+
+const RANGE_MODE_OPTIONS: UiSegmentedOption<RangeMode>[] = [
+  { value: "all", label: "全部帧", title: "在全部帧上显示" },
+  { value: "frames", label: "指定帧", title: "只在指定的帧上显示（剪辑模式画布在播放头进入该范围时显示）" },
+];
+
+interface RangeBadge {
+  /** “9–11” / “9” / “范围外” */
+  text: string;
+  /** 悬停提示与读屏文字 */
+  description: string;
+  /** 显示范围与当前片段没有交集 */
+  outside: boolean;
+}
+
+/** 图层的范围徽标；全部帧（没有 frameSpan）时为 null。 */
+function layerRangeBadge(layer: CanvasTextLayer): RangeBadge | null {
+  if (!layer.frameSpan) return null;
+  const numbers = layerFrameNumbers(layer);
+  if (!numbers) {
+    return { text: "范围外", description: "显示范围不在当前截取范围内，暂不显示", outside: true };
+  }
+  const text = numbers.from === numbers.to ? `${numbers.from}` : `${numbers.from}–${numbers.to}`;
+  return { text, description: `显示范围：第 ${text} 帧`, outside: false };
+}
+
+/** 图层 id → 范围徽标（图层行一次计算）。 */
+const rangeBadges = computed(() => new Map(textLayers.value.map((layer) => [layer.id, layerRangeBadge(layer)])));
+
+/** 当前片段的帧数：逐帧模式（或帧号仍有效的帧集）为实际帧数，否则按当前参数预计。 */
+const rangeFrameCount = computed(() => frameTiming.value.frameCount);
+const canEditRange = computed(() => Boolean(media.value && activeLayer.value) && rangeFrameCount.value >= 1);
+/** “使用当前选择”：只有逐帧模式中有帧集时选区才有意义。 */
+const canUseSelection = computed(() => frameMode.value === "frames" && frameCount.value > 0 && selectionInfo.value !== null);
+
+const rangeMode = computed<RangeMode>(() => (activeLayer.value?.frameSpan ? "frames" : "all"));
+const activeFrameNumbers = computed(() => (activeLayer.value ? layerFrameNumbers(activeLayer.value) : null));
+const activeRangeBadge = computed(() => (activeLayer.value ? (rangeBadges.value.get(activeLayer.value.id) ?? null) : null));
+
+const useSelectionTooltip = computed(() => {
+  if (canUseSelection.value && selectionInfo.value) return `将显示范围设为当前选择：${selectionInfo.value.label}`;
+  return frameMode.value === "frames" ? "抽帧完成后可用" : "进入逐帧模式并在胶片条中选择帧后可用";
+});
+
+/** 源时间提示（锚点是源视频时间，修改帧率或截取范围后仍附着在同一画面）。 */
+const rangeHint = computed(() => {
+  const span = activeLayer.value?.frameSpan;
+  if (!span) return "";
+  const lo = Math.min(span.startMs, span.endMs);
+  const hi = Math.max(span.startMs, span.endMs);
+  const time = lo === hi ? formatFrameTime(lo) : `${formatFrameTime(lo)} – ${formatFrameTime(hi)}`;
+  const notes = [`源时间 ${time}`];
+  if (!frameTiming.value.exact) notes.push("帧号按当前参数预计，以逐帧模式的抽帧结果为准");
+  if (frameMode.value !== "frames") notes.push("剪辑模式画布只在播放头进入该范围时显示此图层");
+  return `${notes.join("；")}。`;
+});
+
+/**
+ * 切换显示范围。改为“指定帧”时的初始范围：逐帧模式中为当前选择，剪辑模式中为整个片段（画布暂不变化，
+ * 再按需缩小起止帧）。
+ */
+function setRangeMode(mode: RangeMode): void {
+  const layer = activeLayer.value;
+  if (!layer) return;
+  if (mode === "all") {
+    setLayerAllFrames(layer.id);
+    return;
+  }
+  if (layer.frameSpan) return;
+  if (canUseSelection.value) setLayerFrameSpanToSelection(layer.id);
+  else setLayerFrameNumbers(layer.id, 1, rangeFrameCount.value);
+}
+
+/** 起止帧（显示序号）：起止颠倒时由 setLayerFrameNumbers 交换，超出帧数时钳制。 */
+function onRangeFromChange(from: number): void {
+  const layer = activeLayer.value;
+  if (!layer) return;
+  setLayerFrameNumbers(layer.id, from, activeFrameNumbers.value?.to ?? from);
+}
+
+function onRangeToChange(to: number): void {
+  const layer = activeLayer.value;
+  if (!layer) return;
+  setLayerFrameNumbers(layer.id, activeFrameNumbers.value?.from ?? to, to);
+}
+
+function useSelectionForRange(): void {
+  const layer = activeLayer.value;
+  if (!layer || !canUseSelection.value) return;
+  setLayerFrameSpanToSelection(layer.id);
+}
 </script>
 
 <template>
@@ -150,8 +266,8 @@ function formatPercent(value: number): string {
     <UiSection title="文字图层" :icon="Layers">
       <template #actions>
         <UiButton
-          v-if="textLayers.length < 4"
-          v-tooltip="'添加文字图层（最多 4 个）'"
+          v-if="textLayers.length < MAX_TEXT_LAYERS"
+          v-tooltip="`添加文字图层（最多 ${MAX_TEXT_LAYERS} 个）`"
           variant="ghost"
           size="sm"
           :icon="Plus"
@@ -177,6 +293,16 @@ function formatPercent(value: number): string {
           >
             <span class="layer-row__tag">T{{ index + 1 }}</span>
             <span class="layer-row__text">{{ layer.text || '未命名' }}</span>
+            <!-- 逐帧文字的显示范围（显示序号）；全部帧的图层不显示 -->
+            <span
+              v-if="rangeBadges.get(layer.id)"
+              v-tooltip="rangeBadges.get(layer.id)?.description"
+              class="layer-row__range"
+              :class="{ 'is-outside': rangeBadges.get(layer.id)?.outside }"
+            >
+              <span aria-hidden="true">{{ rangeBadges.get(layer.id)?.text }}</span>
+              <span class="sr-only">，{{ rangeBadges.get(layer.id)?.description }}</span>
+            </span>
           </button>
           <UiIconButton
             :icon="layer.visible ? Eye : EyeOff"
@@ -195,6 +321,11 @@ function formatPercent(value: number): string {
         </li>
       </ul>
 
+      <p v-if="outOfRangeTextLayerCount > 0" class="pane-note pane-note--warning">
+        <TriangleAlert class="pane-note__icon" :size="14" :stroke-width="1.75" aria-hidden="true" />
+        <span>{{ outOfRangeTextLayerCount }} 个图层的显示范围不在当前截取范围内：暂不显示，导出时忽略。</span>
+      </p>
+
       <UiField label="台词内容（可在画布直接拖拽位置）">
         <template #default="{ id }">
           <UiTextField
@@ -210,6 +341,88 @@ function formatPercent(value: number): string {
           />
         </template>
       </UiField>
+    </UiSection>
+
+    <!-- 显示范围（frame-editor design §2.1）：当前图层在全部帧显示，或只在指定的帧（显示序号，1 起）上显示 -->
+    <UiSection title="显示范围" :icon="GalleryHorizontalEnd">
+      <template #actions>
+        <UiBadge
+          v-if="activeRangeBadge"
+          size="sm"
+          :tone="activeRangeBadge.outside ? 'warning' : 'accent'"
+          class="range-badge"
+        >
+          {{ activeRangeBadge.outside ? activeRangeBadge.text : `第 ${activeRangeBadge.text} 帧` }}
+        </UiBadge>
+      </template>
+
+      <UiSegmented
+        :model-value="rangeMode"
+        :options="RANGE_MODE_OPTIONS"
+        size="sm"
+        block
+        :disabled="!canEditRange"
+        aria-label="当前图层的显示范围"
+        @update:model-value="setRangeMode"
+      />
+
+      <template v-if="rangeMode === 'frames'">
+        <div class="range-fields">
+          <UiNumberField
+            :model-value="activeFrameNumbers?.from ?? null"
+            prefix="从第"
+            suffix="帧"
+            :min="1"
+            :max="rangeFrameCount"
+            :step="1"
+            size="sm"
+            placeholder="—"
+            :disabled="!canEditRange"
+            aria-label="显示范围：从第几帧"
+            @update:model-value="onRangeFromChange"
+          />
+          <UiNumberField
+            :model-value="activeFrameNumbers?.to ?? null"
+            prefix="到第"
+            suffix="帧"
+            :min="1"
+            :max="rangeFrameCount"
+            :step="1"
+            size="sm"
+            placeholder="—"
+            :disabled="!canEditRange"
+            aria-label="显示范围：到第几帧"
+            @update:model-value="onRangeToChange"
+          />
+        </div>
+
+        <!-- 禁用的按钮不显示悬停提示：禁用时由外层承接原因 -->
+        <span
+          v-tooltip="canUseSelection ? null : useSelectionTooltip"
+          class="selection-slot"
+          :class="{ 'is-disabled': !canUseSelection }"
+        >
+          <UiButton
+            v-tooltip="canUseSelection ? useSelectionTooltip : null"
+            size="sm"
+            block
+            :icon="SquareDashedMousePointer"
+            :disabled="!canUseSelection"
+            @click="useSelectionForRange"
+          >
+            使用当前选择
+          </UiButton>
+        </span>
+
+        <p v-if="activeLayer?.frameSpan && !activeFrameNumbers" class="pane-note pane-note--warning">
+          <TriangleAlert class="pane-note__icon" :size="14" :stroke-width="1.75" aria-hidden="true" />
+          <span>显示范围不在当前截取范围内：此图层暂不显示，导出时忽略。重新填写起止帧即可移回范围内。</span>
+        </p>
+        <p class="pane-note range-hint">{{ rangeHint }}</p>
+      </template>
+      <p v-else class="pane-note">
+        <span>在全部帧上显示。选“指定帧”可只在部分帧出现，例如第 9–11 帧突然弹出一行字。</span>
+      </p>
     </UiSection>
 
     <!-- 核心外观：字号、文字色、描边宽、描边色 + 字幕背景底框（原 L3792–3811） -->
@@ -526,6 +739,71 @@ function formatPercent(value: number): string {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+
+/* 逐帧文字的范围徽标：靠右、不收缩；与当前图层的标签同色系 */
+.layer-row__range {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  height: 18px;
+  padding: 0 var(--space-1-5);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+  font-variant-numeric: tabular-nums;
+  color: var(--accent-text);
+  white-space: nowrap;
+  background: var(--accent-softer);
+  border-radius: var(--radius-xs);
+}
+
+/* 当前图层行本身是强调色浅底：徽标加深一级保持可辨 */
+.layer-row.is-active .layer-row__range {
+  background: var(--accent-soft);
+}
+
+.layer-row__range.is-outside.is-outside {
+  color: var(--warning);
+  background: var(--warning-soft);
+}
+
+.pane-note--warning {
+  color: var(--warning);
+}
+
+/* ---------- 显示范围 ---------- */
+
+.range-badge.range-badge {
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: 132px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.range-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+/* 禁用的按钮让出指针事件，外层才能收到悬停并显示原因提示 */
+.selection-slot {
+  display: flex;
+  min-width: 0;
+}
+
+.selection-slot.is-disabled {
+  cursor: not-allowed;
+}
+
+.selection-slot.is-disabled > * {
+  pointer-events: none;
+}
+
+.range-hint {
+  font-variant-numeric: tabular-nums;
 }
 
 /* ---------- 字段网格与底框 ---------- */

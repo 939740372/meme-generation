@@ -7,6 +7,7 @@ import {
   readFileAsDataUrl,
   revealFileInDir,
   type ExportRecord,
+  type RenderPlan,
 } from "@/lib/desktop";
 import { bgmDuration, bgmName, bgmPath, bgmVolume, origAudioVolume } from "./audio";
 import { crop, useCrop } from "./crop";
@@ -21,11 +22,12 @@ import {
   outputPath,
   outputWidth,
 } from "./exportSettings";
+import { exitFrameMode, frameMode, frameSpanFromPlanLayer, resetFrameEditor, restoreFrameEditsFromPlan } from "./frames";
 import { inputPath, media } from "./media";
 import { setupVideoPreview } from "./playback";
 import { isDesktop } from "./session";
 import { imagePath, imagePreviewUrl, imageWidth, imageX, imageY, useImage } from "./sticker";
-import { activeLayerId, textLayers, useText } from "./textLayers";
+import { activeLayerId, clearLayerFrameSpans, textLayers, useText } from "./textLayers";
 import { endSecs, startSecs } from "./timeline";
 import { showToast } from "./ui";
 import { buildRenderPlan } from "./workspace";
@@ -64,10 +66,20 @@ export async function loadHistoryPlan(record: ExportRecord): Promise<void> {
   const p = record.plan;
   if (!p) return;
 
+  // 载入参数会改写逐帧模式锁定的截取范围、帧率、宽度与视频预设：先回到剪辑模式（design §2.1）
+  if (frameMode.value === "frames") {
+    exitFrameMode();
+    showToast("已返回剪辑模式以载入参数", "info");
+  }
+
   if (p.inputPath && (!media.value || media.value.path !== p.inputPath)) {
     if (isDesktop.value) {
       try {
         const probed = await probeMedia(p.inputPath);
+        // 换到另一个视频：退出逐帧模式并释放帧目录（逐帧修改随后由计划恢复）；保留的文字图层
+        // 变为全部帧图层（显示范围锚定在旧视频的源时间上，与 chooseVideo 一致）
+        resetFrameEditor();
+        clearLayerFrameSpans();
         media.value = probed;
         inputPath.value = p.inputPath;
         setupVideoPreview(p.inputPath);
@@ -75,9 +87,14 @@ export async function loadHistoryPlan(record: ExportRecord): Promise<void> {
         showToast("源视频文件已被移动，已恢复其他参数", "info");
       }
     } else {
+      resetFrameEditor();
+      clearLayerFrameSpans();
       inputPath.value = p.inputPath;
     }
   }
+
+  // 逐帧修改与逐帧文字以源时间为键：只有计划的源视频就是当前视频时才恢复
+  const frameDataApplies = !p.inputPath || inputPath.value === p.inputPath;
 
   startSecs.value = p.startSecs;
   endSecs.value = p.endSecs;
@@ -98,25 +115,30 @@ export async function loadHistoryPlan(record: ExportRecord): Promise<void> {
 
   if (p.textLayers && p.textLayers.length > 0) {
     useText.value = true;
-    textLayers.value = p.textLayers.map((l, idx) => ({
-      id: l.id || `layer-${idx + 1}`,
-      text: l.text,
-      x: l.x,
-      y: l.y,
-      size: l.size,
-      color: l.color,
-      strokeWidth: l.strokeWidth ?? 2,
-      strokeColor: l.strokeColor ?? "#000000",
-      useBox: l.useBox ?? false,
-      boxColor: l.boxColor ?? "#000000",
-      boxOpacity: l.boxOpacity ?? 0.6,
-      visible: l.visible ?? true,
-      rotation: l.rotation ?? 0,
-      arcRadius: l.arcRadius ?? 0,
-      isItalic: l.isItalic ?? false,
-      shadowOffset: l.shadowOffset ?? 0,
-      shadowColor: l.shadowColor ?? "#000000",
-    }));
+    textLayers.value = p.textLayers.map((l, idx) => {
+      // 逐帧文字：显示范围用计划保存的源时间（或按计划的时间基准由帧号反算）
+      const frameSpan = frameDataApplies ? frameSpanFromPlanLayer(l, p) : undefined;
+      return {
+        id: l.id || `layer-${idx + 1}`,
+        text: l.text,
+        x: l.x,
+        y: l.y,
+        size: l.size,
+        color: l.color,
+        strokeWidth: l.strokeWidth ?? 2,
+        strokeColor: l.strokeColor ?? "#000000",
+        useBox: l.useBox ?? false,
+        boxColor: l.boxColor ?? "#000000",
+        boxOpacity: l.boxOpacity ?? 0.6,
+        visible: l.visible ?? true,
+        rotation: l.rotation ?? 0,
+        arcRadius: l.arcRadius ?? 0,
+        isItalic: l.isItalic ?? false,
+        shadowOffset: l.shadowOffset ?? 0,
+        shadowColor: l.shadowColor ?? "#000000",
+        ...(frameSpan ? { frameSpan } : {}),
+      };
+    });
     activeLayerId.value = textLayers.value[0].id;
   } else if (p.textOverlay) {
     useText.value = true;
@@ -215,6 +237,9 @@ export async function loadHistoryPlan(record: ExportRecord): Promise<void> {
     origAudioVolume.value = 100;
   }
 
+  // 逐帧修改：用计划自身的 startSecs / fps / videoFilter 把帧号反算为源时间（计划没有时清空）
+  if (frameDataApplies) restoreFrameEditsFromPlan(p);
+
   outputPath.value = p.outputPath;
   showToast(`已恢复「${record.fileName}」的历史制作参数`);
 }
@@ -231,9 +256,15 @@ export function clearAllHistory(): void {
   showToast("历史记录已清空");
 }
 
-export async function addHistoryRecord(filePath: string, bytes: number): Promise<void> {
+/**
+ * 记录一次完成的导出。plan 为实际渲染的计划（单个导出 / 队列项），其 outputPath 改为实际输出文件；
+ * 缺省时退回当前工作区的计划。
+ */
+export async function addHistoryRecord(filePath: string, bytes: number, plan?: RenderPlan): Promise<void> {
   const fileName = filePath.split(/[\\/]/).pop() ?? "meme.gif";
-  const planSnapshot = buildRenderPlan();
+  const planSnapshot: RenderPlan = plan
+    ? { ...(JSON.parse(JSON.stringify(plan)) as RenderPlan), outputPath: filePath }
+    : buildRenderPlan();
   const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   const record: ExportRecord = {
     id,

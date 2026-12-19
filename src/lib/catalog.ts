@@ -1,4 +1,5 @@
 // 纯常量与类型（由 App.vue 迁出）：不依赖任何响应式状态，供 state 模块与组件共同引用。
+import type { FrameEffect } from "./desktop";
 
 export type TaskStatus =
   | "idle"
@@ -9,8 +10,8 @@ export type TaskStatus =
   | "failed"
   | "cancelled";
 
-// 右侧属性检查器分栏
-export type InspectorTab = "canvas" | "text" | "media" | "export";
+// 右侧属性检查器分栏（"frames" 仅在逐帧模式中出现，frame-editor design §2.1）
+export type InspectorTab = "frames" | "canvas" | "text" | "media" | "export";
 
 // 素材抽屉分栏
 export type DrawerTab = "history" | "templates" | "stickers" | "queue" | "sfx";
@@ -142,4 +143,34 @@ export const ADJUSTMENT_PRESETS: AdjustmentPreset[] = [
     icon: "🌫️",
     values: { brightness: 8, contrast: -8, saturation: -10, sharpen: 0, blur: 32, hue: 0, vignette: true },
   },
+];
+
+// 逐帧模式：单帧特效（FrameInspector 的 UiSegmented）与定格倍数（UiSelect），frame-editor design §2.1
+export type FrameEffectChoice = FrameEffect | "none";
+
+export interface FrameEffectOption {
+  key: FrameEffectChoice;
+  label: string;
+}
+
+export const FRAME_EFFECT_OPTIONS: FrameEffectOption[] = [
+  { key: "none", label: "无" },
+  { key: "grayscale", label: "黑白" },
+  { key: "invert", label: "反色" },
+  { key: "vintage", label: "复古" },
+  { key: "contrast", label: "高反差" },
+];
+
+export interface FrameHoldOption {
+  /** 该帧总显示次数；1 = 不定格 */
+  value: number;
+  label: string;
+}
+
+export const FRAME_HOLD_OPTIONS: FrameHoldOption[] = [
+  { value: 1, label: "×1 不定格" },
+  { value: 2, label: "×2" },
+  { value: 3, label: "×3" },
+  { value: 5, label: "×5" },
+  { value: 10, label: "×10" },
 ];

@@ -16,6 +16,11 @@ export const isPreviewPlaying = ref<boolean>(false);
 export const isPreviewMuted = ref<boolean>(true);
 export const isNativeVideoSupported = ref<boolean>(true);
 export const isExtractingFrame = ref<boolean>(false);
+/**
+ * 剪辑模式播放头（源视频时间，毫秒）：由 timeupdate（含 seek 完成后的那一次）与降级抽帧预览更新，
+ * 用于在剪辑画布上只显示落在显示范围内的逐帧文字（frame-editor design §4.3，见 frames.isLayerVisibleAtPlayhead）。
+ */
+export const playheadMs = ref<number>(0);
 let frameExtractTimer: ReturnType<typeof setTimeout> | null = null;
 
 export async function refreshExtractedFrame(targetSecs?: number): Promise<void> {
@@ -27,6 +32,10 @@ export async function refreshExtractedFrame(targetSecs?: number): Promise<void> 
     const frame = await extractVideoFrame(inputPath.value, time, 640);
     if (frame) {
       extractedFrameUrl.value = frame;
+      // 降级为抽帧预览时，播放头就是当前抽帧的时间（原生视频由 timeupdate 维护）
+      if (!isNativeVideoSupported.value) {
+        playheadMs.value = Math.round(time * 1000);
+      }
     }
   } catch {
     // ignore
@@ -47,8 +56,10 @@ export function setupVideoPreview(filePath: string): void {
     videoAssetUrl.value = "";
     extractedFrameUrl.value = "";
     isPreviewPlaying.value = false;
+    playheadMs.value = 0;
     return;
   }
+  playheadMs.value = Math.round(startSecs.value * 1000);
   isNativeVideoSupported.value = true;
   videoAssetUrl.value = getVideoAssetUrl(filePath);
   refreshExtractedFrame(startSecs.value);
@@ -86,6 +97,13 @@ export function togglePlayPreview(): void {
   }
 }
 
+/** 暂停视频预览（进入逐帧模式时调用）；未在播放时不做任何事。 */
+export function pausePreview(): void {
+  if (!isPreviewPlaying.value) return;
+  previewVideoRef.value?.pause();
+  isPreviewPlaying.value = false;
+}
+
 export function togglePreviewMute(): void {
   isPreviewMuted.value = !isPreviewMuted.value;
 }
@@ -99,11 +117,13 @@ export function handleVideoTimeUpdate(): void {
       previewVideoRef.value.play().catch(() => {});
     }
   }
+  playheadMs.value = Math.round(previewVideoRef.value.currentTime * 1000);
 }
 
 export function handleVideoLoadedMetadata(): void {
   if (previewVideoRef.value) {
     previewVideoRef.value.currentTime = startSecs.value;
+    playheadMs.value = Math.round(startSecs.value * 1000);
   }
 }
 

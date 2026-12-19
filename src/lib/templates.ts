@@ -1,3 +1,6 @@
+import type { FrameSpan } from "./desktop";
+import type { FrameEditsBySource } from "./frameMath";
+
 export interface TextStyleConfig {
   defaultText?: string;
   size: number;
@@ -45,6 +48,8 @@ export interface CanvasTextLayer {
   isItalic?: boolean;
   shadowOffset?: number;
   shadowColor?: string;
+  /** 逐帧文字的显示范围（源视频时间锚点）；缺省 = 全部帧。frame-editor design §4.1 */
+  frameSpan?: FrameSpan | null;
 }
 
 export interface StudioDraft {
@@ -104,6 +109,8 @@ export interface StudioDraft {
   } | null;
   sourceWidth?: number;
   sourceHeight?: number;
+  /** 逐帧编辑（源时间键）；旧草稿没有该字段。frame-editor design §4.3 */
+  frameEditsBySource?: FrameEditsBySource;
 }
 
 export const BUILTIN_TEMPLATES: MemeTemplate[] = [

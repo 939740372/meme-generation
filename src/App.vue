@@ -2,7 +2,10 @@
 // 应用外壳：状态与业务逻辑位于 src/state/*.ts 与 src/lib/*.ts，各区域视图位于 src/components/*。
 // 这里只保留布局网格、监听器安装，以及挂载/卸载生命周期（启动流程、window 键盘监听）。
 // 舞台尺寸的 ResizeObserver 由 PreviewStage 自行维护（全局唯一）。
-import { onBeforeUnmount, onMounted } from "vue";
+// 逐帧模式（frame-editor design §2.1）：舞台区换成 FrameStage，时间栏换成 FrameTimeline（播控 + 胶片条）；
+// PreviewStage / TimelineBar 用 v-show 隐藏并保持挂载，<video> 元素与舞台 ResizeObserver 不随模式切换重建。
+// 逐帧模式的键盘路由（← → Home End 空格 Esc）在 state/keyboard.ts，随下方的 window keydown 监听生效。
+import { computed, onBeforeUnmount, onMounted } from "vue";
 import {
   getBuiltinSfx,
   getBuiltinStickers,
@@ -18,6 +21,7 @@ import {
   desktopInfo,
   disposeSfxAudioPlayer,
   errorMessage,
+  frameMode,
   handleCheckUpdate,
   handleKeydown,
   hwAccelInfo,
@@ -43,8 +47,13 @@ import StageToolbar from "@/components/stage/StageToolbar.vue";
 import PreviewStage from "@/components/stage/PreviewStage.vue";
 import TimelineBar from "@/components/stage/TimelineBar.vue";
 import InspectorPanel from "@/components/inspector/InspectorPanel.vue";
+import FrameStage from "@/components/frames/FrameStage.vue";
+import FrameTimeline from "@/components/frames/FrameTimeline.vue";
+import ConfirmDialog from "@/components/dialogs/ConfirmDialog.vue";
 import SaveTemplateDialog from "@/components/dialogs/SaveTemplateDialog.vue";
 import UpdateDialog from "@/components/dialogs/UpdateDialog.vue";
+
+const isFrameMode = computed(() => frameMode.value === "frames");
 
 // 在组件 setup 期间按原 App.vue 中 watch() 的声明顺序安装监听器，
 // 保持监听器的创建时机、组件作用域归属与调度刷新顺序不变。
@@ -95,21 +104,25 @@ onBeforeUnmount(() => {
 
     <main id="workspace" class="app-shell__workspace">
       <StageToolbar />
-      <!-- 舞台容器：PreviewStage 占满；导出结果卡片绝对定位在画布右下角（不遮挡时间栏） -->
+      <!-- 舞台容器：PreviewStage（剪辑）/ FrameStage（逐帧）占满；导出结果卡片绝对定位在画布右下角（不遮挡时间栏）。
+           剪辑舞台与时间栏只隐藏不卸载（v-show），逐帧组件随模式挂载 / 卸载（v-if） -->
       <div class="app-shell__stage">
-        <PreviewStage />
+        <PreviewStage v-show="!isFrameMode" />
+        <FrameStage v-if="isFrameMode" />
         <ExportResultCard />
       </div>
-      <TimelineBar />
+      <TimelineBar v-show="!isFrameMode" />
+      <FrameTimeline v-if="isFrameMode" />
     </main>
 
     <InspectorPanel class="app-shell__inspector" />
     <AppStatusBar class="app-shell__status" />
 
-    <!-- 浮层（各自 Teleport 到 body） -->
+    <!-- 浮层（各自 Teleport 到 body）；ConfirmDialog 是全局唯一的二次确认弹窗（state/ui.ts confirmAction） -->
     <AppToast />
     <SaveTemplateDialog />
     <UpdateDialog />
+    <ConfirmDialog />
   </div>
 </template>
 

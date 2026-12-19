@@ -1,15 +1,19 @@
 <script setup lang="ts">
 // 检查器外壳（原 App.vue R7：aside.controls-panel L3441 + nav.inspector-tabs L3442–3479 + div.inspector-body L3481）。
 // 不接收 props、不发出事件：直接读写 @/state 中的模块级状态（唯一数据源）。
-// 四个分栏沿用原 v-if / v-else-if 链（L3483 / 3719 / 3929 / 4078）：切换时旧分栏卸载，折叠状态等保存在 state 中。
+// 分栏沿用原 v-if / v-else-if 链（L3483 / 3719 / 3929 / 4078）：切换时旧分栏卸载，折叠状态等保存在 state 中。
+// 逐帧模式（frame-editor design §2.1）在最前面增加“帧”分栏（FrameInspector）；进入 / 退出逐帧模式时
+// state/frames.ts 负责切换到“帧”并在退出时回到进入前的分栏。
 import { computed, ref, watch } from "vue";
-import { Download, Frame, Sticker, Type } from "@lucide/vue";
+import { Download, Film, Frame, Sticker, Type } from "@lucide/vue";
 import { UiTabs, type UiTabItem } from "@/components/ui";
 import {
   activeInspectorTab,
   bgmPath,
   currentVideoFilter,
+  editedFrameCount,
   exportFormat,
+  frameMode,
   hasActiveAdjustments,
   imagePath,
   useCrop,
@@ -17,12 +21,21 @@ import {
   useText,
   type InspectorTab,
 } from "@/state";
+import FrameInspector from "@/components/frames/FrameInspector.vue";
 import CanvasInspector from "@/components/inspector/CanvasInspector.vue";
 import TextInspector from "@/components/inspector/TextInspector.vue";
 import MediaInspector from "@/components/inspector/MediaInspector.vue";
 import ExportInspector from "@/components/inspector/ExportInspector.vue";
 
-const inspectorTabs = computed<UiTabItem<InspectorTab>[]>(() => [
+/** 逐帧模式的第一个分栏：所选帧的时序、特效、画质与本帧文字。 */
+const frameTab: UiTabItem<InspectorTab> = {
+  value: "frames",
+  label: "帧",
+  icon: Film,
+  title: "逐帧精修",
+};
+
+const clipTabs = computed<UiTabItem<InspectorTab>[]>(() => [
   {
     value: "canvas",
     label: "画面",
@@ -55,6 +68,22 @@ const inspectorTabs = computed<UiTabItem<InspectorTab>[]>(() => [
   },
 ]);
 
+const inspectorTabs = computed<UiTabItem<InspectorTab>[]>(() =>
+  frameMode.value === "frames"
+    ? // 有画质 / 特效 / 跳过 / 定格修改时显示状态点
+      [{ ...frameTab, dot: editedFrameCount.value > 0 }, ...clipTabs.value]
+    : clipTabs.value,
+);
+
+// “帧”分栏只在逐帧模式中存在：其他途径离开逐帧模式而停在“帧”时回到“画面”，避免标签与面板都落空
+watch(
+  [frameMode, activeInspectorTab],
+  ([mode, tab]) => {
+    if (mode !== "frames" && tab === "frames") activeInspectorTab.value = "canvas";
+  },
+  { immediate: true },
+);
+
 // 切换分栏时滚动区回到顶部（新内容从头开始阅读）
 const bodyRef = ref<HTMLElement | null>(null);
 watch(
@@ -86,7 +115,8 @@ watch(
       role="tabpanel"
       :aria-labelledby="`inspector-tab-${activeInspectorTab}`"
     >
-      <CanvasInspector v-if="activeInspectorTab === 'canvas'" />
+      <FrameInspector v-if="activeInspectorTab === 'frames'" />
+      <CanvasInspector v-else-if="activeInspectorTab === 'canvas'" />
       <TextInspector v-else-if="activeInspectorTab === 'text'" />
       <MediaInspector v-else-if="activeInspectorTab === 'media'" />
       <ExportInspector v-else-if="activeInspectorTab === 'export'" />

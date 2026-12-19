@@ -11,6 +11,8 @@ import {
 import { applyPreset, exportFormat, selectedPresetId, setExportFormat } from "./exportSettings";
 import { getMediaScaleFactor, media } from "./media";
 import {
+  activeLayer,
+  activeLayerId,
   text,
   textArcRadius,
   textBoxColor,
@@ -25,6 +27,7 @@ import {
   textStrokeWidth,
   textUseBox,
   textX,
+  textLayers,
   textY,
   useText,
 } from "./textLayers";
@@ -48,7 +51,24 @@ export function loadTemplates(): void {
   customTemplates.value = getCustomTemplates();
 }
 
+/**
+ * “存为模板”只取普通文字图层的样式，不包含逐帧文字（frame-editor requirements FR-13）：当前图层带显示范围时
+ * 切换到第一个普通图层；没有普通图层时提示并返回 false。
+ */
+function ensureTemplateSourceLayer(): boolean {
+  if (!activeLayer.value?.frameSpan) return true;
+  const plain = textLayers.value.find((layer) => !layer.frameSpan);
+  if (!plain) {
+    showToast("逐帧文字不能存为模板，请先添加一个作用于全部帧的文字图层", "error");
+    return false;
+  }
+  activeLayerId.value = plain.id;
+  showToast("存为模板不包含逐帧文字，已切换到普通文字图层", "info");
+  return true;
+}
+
 export function openSaveTemplateModal(): void {
+  if (!ensureTemplateSourceLayer()) return;
   newTemplateName.value = "我的排版模板";
   isSaveTemplateModalOpen.value = true;
   nextTick(() => {
@@ -59,6 +79,10 @@ export function openSaveTemplateModal(): void {
 export function confirmSaveTemplate(): void {
   const name = newTemplateName.value.trim();
   if (!name) return;
+  if (activeLayer.value?.frameSpan) {
+    showToast("逐帧文字不能存为模板，请选择作用于全部帧的文字图层", "error");
+    return;
+  }
 
   let xRatio = 0.5;
   let yRatio = 0.85;
@@ -102,7 +126,11 @@ export function handleDeleteTemplate(id: string): void {
   showToast("模板已删除");
 }
 
-export function applyTemplate(tpl: MemeTemplate): void {
+/**
+ * 套用模板到当前图层。keepExportPreset：不套用模板推荐的导出预设（逐帧模式锁定尺寸与帧率时由调用方传入；
+ * 本模块层级低于 frames.ts，不能直接读取逐帧模式）。
+ */
+export function applyTemplate(tpl: MemeTemplate, options: { keepExportPreset?: boolean } = {}): void {
   useText.value = true;
   if (!text.value.trim() || text.value === "输入文字") {
     text.value = tpl.textStyle.defaultText || "输入文字";
@@ -135,9 +163,12 @@ export function applyTemplate(tpl: MemeTemplate): void {
     textY.value = Math.max(8, Math.min(Math.max(8, media.value.height - scaledSize), rawY));
   }
 
+  let presetSkipped = false;
   if (tpl.suggestedPresetId) {
     const p = PRESETS.find((item) => item.id === tpl.suggestedPresetId);
-    if (p) applyPreset(p);
+    // 逐帧模式锁定导出预设（宽度、帧率）：只套用文字样式与格式
+    if (p && options.keepExportPreset) presetSkipped = true;
+    else if (p) applyPreset(p);
   }
   if (tpl.suggestedFormat) {
     setExportFormat(tpl.suggestedFormat);
@@ -145,5 +176,9 @@ export function applyTemplate(tpl: MemeTemplate): void {
 
   activeInspectorTab.value = "text";
   isDrawerOpen.value = false;
-  showToast(`已套用「${tpl.name}」模板到当前图层`);
+  showToast(
+    presetSkipped
+      ? `已套用「${tpl.name}」的文字样式；逐帧模式中导出预设已锁定，未改变尺寸与帧率`
+      : `已套用「${tpl.name}」模板到当前图层`,
+  );
 }

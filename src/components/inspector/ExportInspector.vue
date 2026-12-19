@@ -2,8 +2,10 @@
 // 检查器 · 导出分栏（原 App.vue R11，L4078–4206）：导出格式、尺寸与帧率预设、保存路径与编码引擎。
 // 不接收 props、不发出事件，直接读写 @/state 中的模块级状态（唯一数据源）。
 // 是否渲染本分栏（activeInspectorTab === 'export'）由 InspectorPanel 决定。
+// 逐帧模式锁定尺寸与帧率预设、输出宽度与帧率（决定帧号与逐帧画面，frame-editor design §2.1）：控件禁用，
+// 分组标题右侧显示锁图标；导出格式不影响帧号，照常可切换。
 import { computed } from "vue";
-import { Cpu, FileOutput, FolderOpen, HardDrive, WandSparkles, Zap } from "@lucide/vue";
+import { Cpu, FileOutput, FolderOpen, HardDrive, Lock, WandSparkles, Zap } from "@lucide/vue";
 import {
   UiButton,
   UiField,
@@ -17,17 +19,19 @@ import {
 } from "@/components/ui";
 import type { ExportFormat } from "@/lib/desktop";
 import {
-  PRESETS,
   applyPreset,
   chooseOutput,
   currentPresetInfo,
   exportFormat,
   fps,
+  FRAME_LOCK_HINT,
   hwAccelInfo,
   hwAccelPolicy,
+  isFrameModeLocked,
   onManualParameterChange,
   outputPath,
   outputWidth,
+  PRESETS,
   selectedPresetId,
   setExportFormat,
 } from "@/state";
@@ -59,6 +63,8 @@ const engineTitle = computed(() =>
 const engineDescription = computed(() =>
   gpuActive.value && hwAccelInfo.value ? hwAccelInfo.value.description : "纯软件逐帧运算，兼容性高",
 );
+
+/** 逐帧模式锁定项的统一提示（design §2.1“逐帧模式锁定”）。 */
 </script>
 
 <template>
@@ -86,6 +92,17 @@ const engineDescription = computed(() =>
 
     <!-- 尺寸与帧率预设（原 L4126–4165） -->
     <UiSection title="尺寸与帧率预设" :icon="WandSparkles">
+      <template #badge>
+        <span
+          v-if="isFrameModeLocked"
+          v-tooltip="FRAME_LOCK_HINT"
+          class="lock-mark"
+          role="img"
+          :aria-label="FRAME_LOCK_HINT"
+        >
+          <Lock :size="12" :stroke-width="1.75" aria-hidden="true" />
+        </span>
+      </template>
       <template #actions>
         <span class="section-meta">{{ currentPresetInfo.name }} · {{ currentPresetInfo.badge }}</span>
       </template>
@@ -100,6 +117,7 @@ const engineDescription = computed(() =>
           class="preset-card"
           :class="{ 'is-active': selectedPresetId === p.id }"
           :aria-pressed="selectedPresetId === p.id"
+          :disabled="isFrameModeLocked"
           @click="applyPreset(p)"
         >
           <span class="preset-card__name">{{ p.name }}</span>
@@ -111,6 +129,7 @@ const engineDescription = computed(() =>
           class="preset-card preset-card--wide"
           :class="{ 'is-active': selectedPresetId === 'custom' }"
           :aria-pressed="selectedPresetId === 'custom'"
+          :disabled="isFrameModeLocked"
           @click="selectedPresetId = 'custom'"
         >
           <span class="preset-card__name">自定义</span>
@@ -131,6 +150,7 @@ const engineDescription = computed(() =>
               :min="32"
               :max="1920"
               :step="1"
+              :disabled="isFrameModeLocked"
               @change="onManualParameterChange"
             />
           </template>
@@ -145,6 +165,7 @@ const engineDescription = computed(() =>
               :min="1"
               :max="60"
               :step="1"
+              :disabled="isFrameModeLocked"
               @change="onManualParameterChange"
             />
           </template>
@@ -205,6 +226,26 @@ const engineDescription = computed(() =>
   flex-direction: column;
   gap: var(--space-3);
   min-width: 0;
+}
+
+/* 逐帧模式锁定标记（分组标题右侧） */
+.lock-mark {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  color: var(--text-3);
+  border-radius: var(--radius-xs);
+  transition:
+    color var(--dur-1) var(--ease-out),
+    background-color var(--dur-1) var(--ease-out);
+}
+
+.lock-mark:hover {
+  color: var(--text-2);
+  background: var(--surface-3);
 }
 
 /* 分组标题行右侧的只读说明（补回 actions 区为图标按钮预留的负边距） */
@@ -272,13 +313,19 @@ const engineDescription = computed(() =>
   grid-column: 1 / -1;
 }
 
-.preset-card:hover:not(.is-active) {
+.preset-card:hover:not(.is-active):not(:disabled) {
   color: var(--text-1);
   background: var(--surface-3);
 }
 
-.preset-card:active:not(.is-active) {
+.preset-card:active:not(.is-active):not(:disabled) {
   background: var(--surface-4);
+}
+
+/* 逐帧模式锁定：与控件库禁用样式一致 */
+.preset-card:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
 }
 
 .preset-card.is-active {

@@ -2,6 +2,7 @@
 import { computed, reactive, ref } from "vue";
 import { VIDEO_FILTERS, type AdjustmentPreset, type VideoFilterKey } from "@/lib/catalog";
 import type { ImageAdjustments } from "@/lib/desktop";
+import { adjustmentFilterParts, sharpenKernelMatrixFor } from "@/lib/frameMath";
 import { onManualParameterChange } from "./exportSettings";
 import { showToast } from "./ui";
 
@@ -91,42 +92,14 @@ export function applyAdjustmentPreset(preset: AdjustmentPreset): void {
   showToast(`已应用全帧画质预设：${preset.label}`);
 }
 
-export const sharpenKernelMatrix = computed(() => {
-  const k = Number(((imageAdjustments.sharpen / 100) * 1.6).toFixed(3));
-  const center = Number((1 + 4 * k).toFixed(3));
-  const neg = Number((-k).toFixed(3));
-  return `0 ${neg} 0 ${neg} ${center} ${neg} 0 ${neg} 0`;
-});
+// 锐化卷积核与画质 CSS 片段由 lib/frameMath 提供，剪辑模式与逐帧模式共用同一实现（输出逐字节不变）
+export const sharpenKernelMatrix = computed(() => sharpenKernelMatrixFor(imageAdjustments.sharpen));
 
 export const combinedMediaFilterCss = computed(() => {
   const filters: string[] = [];
   if (currentFilterOption.value.cssFilter && currentFilterOption.value.cssFilter !== "none") {
     filters.push(currentFilterOption.value.cssFilter);
   }
-  if (imageAdjustments.brightness !== 0) {
-    const bPct = Math.max(20, Math.round(100 + imageAdjustments.brightness * 0.65));
-    filters.push(`brightness(${bPct}%)`);
-  }
-  if (imageAdjustments.contrast !== 0) {
-    const cPct = Math.max(10, Math.round(100 + imageAdjustments.contrast));
-    filters.push(`contrast(${cPct}%)`);
-  }
-  if (imageAdjustments.saturation !== 0) {
-    const sPct =
-      imageAdjustments.saturation >= 0
-        ? Math.round(100 + imageAdjustments.saturation * 1.5)
-        : Math.max(0, Math.round(100 + imageAdjustments.saturation));
-    filters.push(`saturate(${sPct}%)`);
-  }
-  if (imageAdjustments.hue !== 0) {
-    filters.push(`hue-rotate(${imageAdjustments.hue}deg)`);
-  }
-  if (imageAdjustments.blur > 0) {
-    const px = ((imageAdjustments.blur / 100) * 8).toFixed(2);
-    filters.push(`blur(${px}px)`);
-  }
-  if (imageAdjustments.sharpen > 0) {
-    filters.push("url(#studio-sharpen-filter)");
-  }
+  filters.push(...adjustmentFilterParts(imageAdjustments));
   return filters.length > 0 ? filters.join(" ") : "none";
 });
