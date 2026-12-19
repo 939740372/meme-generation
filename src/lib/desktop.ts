@@ -11,6 +11,8 @@ export interface DesktopInfo {
   platform: string;
 }
 
+export type MediaKind = "video" | "animated-image" | "image";
+
 export interface MediaInfo {
   path: string;
   fileName: string;
@@ -20,6 +22,8 @@ export interface MediaInfo {
   height: number;
   fps: number;
   hasAudio?: boolean;
+  mediaKind?: MediaKind;
+  frameCount?: number | null;
 }
 
 export interface CropArea {
@@ -264,7 +268,19 @@ export async function greetCreator(name: string): Promise<string> {
   return invoke<string>("greet", { name });
 }
 
-export async function pickVideo(): Promise<string | null> {
+export const VIDEO_EXTENSIONS = ["mp4", "mov", "mkv", "webm", "avi", "m4v"] as const;
+export const IMAGE_AND_ANIMATED_EXTENSIONS = [
+  "gif",
+  "webp",
+  "png",
+  "jpg",
+  "jpeg",
+  "bmp",
+  "apng",
+  "avif",
+] as const;
+
+export async function pickMedia(): Promise<string | null> {
   requireDesktopRuntime();
 
   const selected = await open({
@@ -272,13 +288,25 @@ export async function pickVideo(): Promise<string | null> {
     directory: false,
     filters: [
       {
+        name: "全部支持的文件（视频 / 图片 / 动图）",
+        extensions: [...VIDEO_EXTENSIONS, ...IMAGE_AND_ANIMATED_EXTENSIONS],
+      },
+      {
+        name: "图片与动图",
+        extensions: [...IMAGE_AND_ANIMATED_EXTENSIONS],
+      },
+      {
         name: "视频",
-        extensions: ["mp4", "mov", "mkv", "webm", "avi", "m4v"],
+        extensions: [...VIDEO_EXTENSIONS],
       },
     ],
   });
 
   return typeof selected === "string" ? selected : null;
+}
+
+export async function pickVideo(): Promise<string | null> {
+  return pickMedia();
 }
 
 export async function pickPng(): Promise<string | null> {
@@ -413,7 +441,7 @@ export function readableFrameCommandError(command: FrameCommand, code: string, d
     case "TEMP_DIR_UNAVAILABLE":
       return "无法创建或写入临时抽帧目录，请检查磁盘空间和权限。";
     case "INPUT_NOT_FOUND":
-      return "找不到源视频文件，它可能已被移动或删除。";
+      return "找不到源文件，它可能已被移动或删除。";
     case "TASK_FAILED":
       return "后台任务异常结束，请重试。";
     default:

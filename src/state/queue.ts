@@ -61,7 +61,7 @@ export function loadQueueFromStorage(): void {
 /** 加入导出队列；有逐帧修改时先校准帧集并做导出前检查（workspace.prepareFrameExport）。 */
 export async function addToQueue(): Promise<void> {
   if (!canRender.value) {
-    showToast("请先选择视频并配置有效导出参数", "error");
+    showToast("请先选择文件并配置有效导出参数", "error");
     return;
   }
   if (!(await prepareFrameExport("queue"))) {

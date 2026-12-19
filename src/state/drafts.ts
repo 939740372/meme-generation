@@ -188,7 +188,7 @@ export async function restoreDraftIfAvailable(): Promise<void> {
         const nextMedia = await probeMedia(draft.inputPath);
         media.value = nextMedia;
         inputPath.value = draft.inputPath;
-        setupVideoPreview(draft.inputPath);
+        setupVideoPreview(draft.inputPath, nextMedia.mediaKind);
         outputPath.value = draft.outputPath || defaultOutputPath(draft.inputPath, draft.format);
         startSecs.value = draft.startSecs;
         endSecs.value = draft.endSecs;

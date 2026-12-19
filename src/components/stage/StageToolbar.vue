@@ -108,7 +108,7 @@ const outOfRangeHint = computed(() => {
           {{ isPreviewPlaying ? "循环播放中" : "可播放预览" }}
         </UiBadge>
         <UiBadge v-else-if="media" tone="warning">高清抽帧预览</UiBadge>
-        <UiBadge v-else>等待导入视频</UiBadge>
+        <UiBadge v-else>等待导入文件</UiBadge>
       </template>
 
       <!-- 画面尺寸：开启裁切时显示裁切尺寸 -->

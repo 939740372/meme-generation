@@ -2,14 +2,14 @@
 import { computed, nextTick, ref } from "vue";
 import { PRESETS } from "@/lib/catalog";
 import {
-  pickVideo,
+  pickMedia,
   probeMedia,
   type MediaInfo,
   type RenderPlan,
   type TextOverlay,
 } from "@/lib/desktop";
 import { readableError } from "@/lib/format";
-import { MAX_OUTPUT_FRAMES, normalizeSpan, spanToRange } from "@/lib/frameMath";
+import { MAX_FRAME_COUNT, MAX_OUTPUT_FRAMES, normalizeSpan, spanToRange } from "@/lib/frameMath";
 import { clearDraftFromStorage } from "@/lib/templates";
 import {
   bgmDuration,
@@ -39,6 +39,7 @@ import {
   fps,
   hwAccelPolicy,
   includeAudio,
+  onManualParameterChange,
   outputPath,
   outputWidth,
   selectedPresetId,
@@ -46,6 +47,7 @@ import {
 import {
   buildFrameEditsForPlan,
   ensureFreshFrameSet,
+  enterFrameMode,
   exportFrameBasis,
   frameExtraction,
   frameModeAvailability,
@@ -56,7 +58,7 @@ import {
   registerFramePlanBuilder,
   resetFrameEditor,
 } from "./frames";
-import { inputPath, media } from "./media";
+import { inputPath, isDirectFrameMediaKind, media } from "./media";
 import { setupVideoPreview } from "./playback";
 import { errorMessage, isBusy, progress, status, statusMessage } from "./session";
 import { updateStageSize } from "./stage";
@@ -70,15 +72,41 @@ export const canRender = computed(
 );
 
 export function applyMediaDefaults(nextMedia: MediaInfo): void {
-  const suggestedEnd = Math.min(nextMedia.durationSecs, 3);
-  endSecs.value = Number(suggestedEnd.toFixed(2));
+  startSecs.value = 0;
   applyPreset(PRESETS[1]); // 默认应用微信大表情 (320px, 12fps)
+
+  if (nextMedia.mediaKind === "image") {
+    if (nextMedia.width >= 32 && nextMedia.width < outputWidth.value) {
+      outputWidth.value = nextMedia.width;
+      onManualParameterChange();
+    }
+    endSecs.value = Number(Math.max(0.1, nextMedia.durationSecs).toFixed(2));
+  } else if (nextMedia.mediaKind === "animated-image") {
+    let manualChanged = false;
+    if (nextMedia.fps >= 1 && nextMedia.fps <= 30) {
+      fps.value = Math.round(nextMedia.fps);
+      manualChanged = true;
+    }
+    if (nextMedia.width >= 32 && nextMedia.width < outputWidth.value) {
+      outputWidth.value = nextMedia.width;
+      manualChanged = true;
+    }
+    if (manualChanged) {
+      onManualParameterChange();
+    }
+    const maxSecs = Math.floor((MAX_FRAME_COUNT / Math.max(1, fps.value)) * 100) / 100;
+    endSecs.value = Number(Math.min(nextMedia.durationSecs, Math.max(0.1, maxSecs)).toFixed(2));
+  } else {
+    const suggestedEnd = Math.min(nextMedia.durationSecs, 3);
+    endSecs.value = Number(suggestedEnd.toFixed(2));
+  }
+
   crop.x = 0;
   crop.y = 0;
   crop.width = nextMedia.width;
   crop.height = nextMedia.height;
 
-  // 若当前尚未启用文字图层且仅有默认图层，按源视频分辨率自适应设置合理的默认字号与位置
+  // 若当前尚未启用文字图层且仅有默认图层，按源文件分辨率自适应设置合理的默认字号与位置
   const scaleFactor = Math.max(0.5, Math.min(4.0, nextMedia.width / 480));
   if (!useText.value && textLayers.value.length === 1) {
     const firstLayer = textLayers.value[0];
@@ -96,43 +124,58 @@ export function applyMediaDefaults(nextMedia: MediaInfo): void {
   });
 }
 
-export async function chooseVideo(): Promise<void> {
+export async function chooseFile(): Promise<void> {
   if (isBusy.value) {
     return;
   }
   errorMessage.value = "";
   status.value = "probing";
-  statusMessage.value = "正在选择视频…";
+  statusMessage.value = "正在选择文件…";
 
   try {
-    const selected = await pickVideo();
+    const selected = await pickMedia();
     if (!selected) {
       status.value = media.value ? "ready" : "idle";
-      statusMessage.value = media.value ? "保留当前视频。" : "选择一个视频开始制作。";
+      statusMessage.value = media.value ? "保留当前文件。" : "选择一个文件开始制作。";
       return;
     }
 
-    // 更换视频：清空逐帧修改并释放帧目录，逐帧文字变为普通图层；重新选择同一文件只释放帧集
+    // 更换文件：清空逐帧修改并释放帧目录，逐帧文字变为普通图层；重新选择同一文件只释放帧集
     // （文件可能已被修改），保留逐帧修改与显示范围。
     const sameInput = selected === inputPath.value;
     resetFrameEditor({ clearEdits: !sameInput });
     if (!sameInput) clearLayerFrameSpans();
 
     inputPath.value = selected;
-    statusMessage.value = "正在读取视频信息…";
+    statusMessage.value = "正在读取文件信息…";
     const nextMedia = await probeMedia(selected);
     media.value = nextMedia;
     applyMediaDefaults(nextMedia);
-    setupVideoPreview(selected);
+    setupVideoPreview(selected, nextMedia.mediaKind);
     outputPath.value = defaultOutputPath(selected, exportFormat.value);
     status.value = "ready";
-    statusMessage.value = "视频已就绪，可以调整参数并导出。";
+
+    if (isDirectFrameMediaKind(nextMedia.mediaKind)) {
+      statusMessage.value =
+        nextMedia.mediaKind === "image"
+          ? "图片已导入，正在进入逐帧模式…"
+          : "动图已导入，正在进入逐帧模式…";
+      await enterFrameMode();
+      statusMessage.value =
+        nextMedia.mediaKind === "image"
+          ? "图片已就绪，已直接进入逐帧模式。"
+          : "动图已就绪，已直接进入逐帧模式。";
+    } else {
+      statusMessage.value = "视频已就绪，可以调整参数并导出。";
+    }
   } catch (error) {
     status.value = "failed";
     errorMessage.value = readableError(error);
-    statusMessage.value = "无法读取这个视频。";
+    statusMessage.value = "无法读取这个文件。";
   }
 }
+
+export const chooseVideo = chooseFile;
 
 /**
  * 当前工作区的导出计划。逐帧部分（frame-editor design §4.3、§5）：带显示范围的图层附带 frameRange（帧号）与

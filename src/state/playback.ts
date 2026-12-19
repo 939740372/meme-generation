@@ -1,6 +1,6 @@
 // 视频预览播放：原生 <video> 片段循环播放，不支持的格式降级为抽帧预览。
 import { ref, watch } from "vue";
-import { extractVideoFrame, getVideoAssetUrl } from "@/lib/desktop";
+import { extractVideoFrame, getVideoAssetUrl, type MediaKind } from "@/lib/desktop";
 import { currentVideoFilter } from "./effects";
 import { inputPath } from "./media";
 import { isDesktop } from "./session";
@@ -51,7 +51,7 @@ export function scheduleFrameRefresh(targetSecs?: number): void {
   }, 100);
 }
 
-export function setupVideoPreview(filePath: string): void {
+export function setupVideoPreview(filePath: string, mediaKind: MediaKind = "video"): void {
   if (!filePath) {
     videoAssetUrl.value = "";
     extractedFrameUrl.value = "";
@@ -60,8 +60,14 @@ export function setupVideoPreview(filePath: string): void {
     return;
   }
   playheadMs.value = Math.round(startSecs.value * 1000);
-  isNativeVideoSupported.value = true;
-  videoAssetUrl.value = getVideoAssetUrl(filePath);
+  if (mediaKind === "image" || mediaKind === "animated-image") {
+    isNativeVideoSupported.value = false;
+    isPreviewPlaying.value = false;
+    videoAssetUrl.value = "";
+  } else {
+    isNativeVideoSupported.value = true;
+    videoAssetUrl.value = getVideoAssetUrl(filePath);
+  }
   refreshExtractedFrame(startSecs.value);
 }
 

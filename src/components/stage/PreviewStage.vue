@@ -21,7 +21,7 @@ import { Film, MoveDiagonal2, Pause, Play, TriangleAlert, Upload } from "@lucide
 import { UiButton, UiEmptyState, vTooltip } from "@/components/ui";
 import {
   activeLayerId,
-  chooseVideo,
+  chooseFile,
   combinedMediaFilterCss,
   crop,
   cropDisplayHeight,
@@ -306,12 +306,12 @@ onBeforeUnmount(() => {
       </button>
     </template>
 
-    <!-- 空状态：未导入视频 -->
-    <UiEmptyState v-else class="preview-empty" :icon="Film" title="导入一段视频开始创作">
+    <!-- 空状态：未导入文件 -->
+    <UiEmptyState v-else class="preview-empty" :icon="Film" title="导入视频或图片开始创作">
       <!-- 分段不换行：窄舞台时只在逗号 / 间隔号后折行，避免孤字 -->
       <template #description>
-        <span class="nowrap">支持常见视频格式，</span>
-        <span class="nowrap">导入后可裁切、加字幕、贴纸并导出 GIF</span>
+        <span class="nowrap">支持常见视频、图片与动图格式，</span>
+        <span class="nowrap">图片与 GIF / WebP 导入后将直接进入逐帧模式</span>
       </template>
       <!-- 原 R3 非桌面提示 -->
       <p v-if="!isDesktop" class="preview-empty__notice">
@@ -322,10 +322,10 @@ onBeforeUnmount(() => {
         </span>
       </p>
       <template #actions>
-        <UiButton variant="primary" size="lg" :icon="Upload" :disabled="isBusy" @click="chooseVideo">
-          导入视频
+        <UiButton variant="primary" size="lg" :icon="Upload" :disabled="isBusy" @click="chooseFile">
+          导入文件
         </UiButton>
-        <small class="preview-empty__formats">MP4 · MOV · WEBM · MKV 等</small>
+        <small class="preview-empty__formats">MP4 · MOV · GIF · WebP · PNG · JPG 等</small>
       </template>
     </UiEmptyState>
   </div>

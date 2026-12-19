@@ -36,12 +36,12 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::{
-    app_error, base_chain, build_preview_graph, cached_hardware_info, frame_edits, input_args,
-    join_last_line, kill_and_reap, path_to_string, probe_media, progress_frames, register_process,
-    spawn_ffmpeg, spawn_last_line_reader, sticker_input_args, trim_error, unregister_process,
-    validate_frame_source, validate_preview_plan, wait_for_exit, AppError, CommandResult,
-    HardwareAccelerationInfo, ManagedProcess, MediaInfo, RenderPlan, RenderState, WaitOutcome,
-    BASE64,
+    app_error, base_chain, build_preview_graph, cached_hardware_info, fill_media_metadata,
+    frame_edits, input_args, join_last_line, kill_and_reap, path_to_string, probe_media,
+    progress_frames, register_process, spawn_ffmpeg, spawn_last_line_reader, sticker_input_args,
+    trim_error, unregister_process, validate_frame_source, validate_preview_plan, wait_for_exit,
+    AppError, CommandResult, HardwareAccelerationInfo, ManagedProcess, MediaInfo, RenderPlan,
+    RenderState, SourceKind, WaitOutcome, BASE64,
 };
 
 #[cfg(unix)]
@@ -573,12 +573,7 @@ fn cancelled_error() -> AppError {
 }
 
 fn fill_source_size(plan: &mut RenderPlan, media: &MediaInfo) {
-    if plan.source_width.is_none() {
-        plan.source_width = Some(media.width);
-    }
-    if plan.source_height.is_none() {
-        plan.source_height = Some(media.height);
-    }
+    fill_media_metadata(plan, media);
 }
 
 fn blocking_task_error(error: impl std::fmt::Display) -> AppError {
@@ -696,12 +691,14 @@ fn extract_args(plan: &RenderPlan, hw_info: &HardwareAccelerationInfo, pattern: 
     args.extend(input_args(plan, hw_info));
     args.extend([
         "-filter_complex".to_string(),
-        format!("[0:v]{}[vout]", base_chain(plan)),
+        format!("{}{}[vout]", plan.video_input_label(), base_chain(plan)),
         "-map".to_string(),
         "[vout]".to_string(),
         "-an".to_string(),
         "-fps_mode".to_string(),
         "passthrough".to_string(),
+        "-pix_fmt".to_string(),
+        "yuvj420p".to_string(),
         "-start_number".to_string(),
         "0".to_string(),
         "-q:v".to_string(),
@@ -738,7 +735,11 @@ pub(crate) fn run_extract_frames(
     fill_source_size(&mut plan, &media);
     validate_frame_source(&plan, &media)?;
     let sample_fps = frame_edits::sample_fps(plan.fps, plan.video_filter.as_deref());
-    let estimate = frame_edits::estimate_frame_count(plan.start_secs, plan.end_secs, sample_fps);
+    let estimate = if plan.source_kind == SourceKind::StillImage {
+        1
+    } else {
+        frame_edits::estimate_frame_count(plan.start_secs, plan.end_secs, sample_fps)
+    };
     // The estimate can be one short, so the real count is checked again after
     // extracting. A bound that never falls short (`max_frame_count`) would
     // reject clips with exactly 600 frames (20 s at 30 fps from a 30 fps source).
@@ -1659,6 +1660,8 @@ mod tests {
                 "-an",
                 "-fps_mode",
                 "passthrough",
+                "-pix_fmt",
+                "yuvj420p",
                 "-start_number",
                 "0",
                 "-q:v",
