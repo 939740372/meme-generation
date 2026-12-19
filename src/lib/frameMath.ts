@@ -266,9 +266,11 @@ export interface FrameEditsBySource {
   overrides: Record<number, FrameOverrideEdit>;
   skipped: Record<number, true>;
   holds: Record<number, number>;
+  /** 可选自定义帧序列（源时间毫秒数组，按源顺序存储）；缺省表示原始帧顺序。 */
+  sequence?: number[];
 }
 
-export type FrameEditCategory = keyof FrameEditsBySource;
+export type FrameEditCategory = "overrides" | "skipped" | "holds";
 
 export function emptyFrameEdits(): FrameEditsBySource {
   return { overrides: {}, skipped: {}, holds: {} };
@@ -278,7 +280,8 @@ export function isFrameEditsEmpty(edits: FrameEditsBySource): boolean {
   return (
     Object.keys(edits.overrides).length === 0 &&
     Object.keys(edits.skipped).length === 0 &&
-    Object.keys(edits.holds).length === 0
+    Object.keys(edits.holds).length === 0 &&
+    (!edits.sequence || edits.sequence.length === 0)
   );
 }
 
@@ -345,7 +348,7 @@ function msKey(key: string): number | null {
 export function sanitizeFrameEdits(raw: unknown): FrameEditsBySource {
   const edits = emptyFrameEdits();
   if (!raw || typeof raw !== "object") return edits;
-  const source = raw as { overrides?: unknown; skipped?: unknown; holds?: unknown };
+  const source = raw as { overrides?: unknown; skipped?: unknown; holds?: unknown; sequence?: unknown };
   if (source.overrides && typeof source.overrides === "object") {
     for (const [key, value] of Object.entries(source.overrides as Record<string, unknown>)) {
       const ms = msKey(key);
@@ -366,6 +369,14 @@ export function sanitizeFrameEdits(raw: unknown): FrameEditsBySource {
       if (ms !== null && repeat >= MIN_HOLD_REPEAT) edits.holds[ms] = repeat;
     }
   }
+  if (Array.isArray(source.sequence)) {
+    const seq = source.sequence
+      .map((item) => Number(item))
+      .filter((ms) => Number.isFinite(ms) && ms >= 0)
+      .map((ms) => Math.round(ms))
+      .slice(0, MAX_OUTPUT_FRAMES);
+    if (seq.length > 0) edits.sequence = seq;
+  }
   return edits;
 }
 
@@ -380,7 +391,19 @@ export function cloneFrameEdits(edits: FrameEditsBySource): FrameEditsBySource {
   }
   for (const key of Object.keys(edits.skipped)) copy.skipped[Number(key)] = true;
   for (const [key, repeat] of Object.entries(edits.holds)) copy.holds[Number(key)] = repeat;
+  if (edits.sequence && edits.sequence.length > 0) copy.sequence = [...edits.sequence];
   return copy;
+}
+
+/** 将源时间表示的自定义帧序列换算为当前帧集内的源顺序帧号；未定义或全越界时返回 null。 */
+export function resolveFrameSequence(edits: FrameEditsBySource, timing: FrameTiming): number[] | null {
+  if (!edits.sequence || edits.sequence.length === 0 || timing.frameCount < 1) return null;
+  const resolved: number[] = [];
+  for (const ms of edits.sequence) {
+    const frame = frameForSourceMs(ms, timing.startSecs, timing.sampleFps);
+    if (frame >= 0 && frame < timing.frameCount) resolved.push(frame);
+  }
+  return resolved.length > 0 ? resolved : null;
 }
 
 function anchorBeats(candidate: number, incumbent: number, canonical: number): boolean {
@@ -527,11 +550,29 @@ export function buildFrameEdits(
     if (entry.adjustments || entry.effect) overrides.push(entry);
   }
   const { skipped, holds: holdMap } = timingMaps(resolved);
-  const skippedFrames = Array.from(skipped).sort((a, b) => a - b);
-  const holds: FrameHold[] = Array.from(holdMap)
-    .sort((a, b) => a[0] - b[0])
-    .map(([frame, repeat]) => ({ frame, repeat }));
-  if (!options.force && overrides.length === 0 && skippedFrames.length === 0 && holds.length === 0) {
+  const rawSeq = resolveFrameSequence(edits, basis);
+  let frameSequence: number[] | undefined;
+  if (rawSeq) {
+    const expanded: number[] = [];
+    for (const frame of rawSeq) {
+      const repeat = resolved.holds.get(frame)?.repeat ?? 1;
+      for (let r = 0; r < Math.max(1, repeat); r += 1) expanded.push(frame);
+    }
+    frameSequence = expanded;
+  }
+  const skippedFrames = frameSequence ? [] : Array.from(skipped).sort((a, b) => a - b);
+  const holds: FrameHold[] = frameSequence
+    ? []
+    : Array.from(holdMap)
+        .sort((a, b) => a[0] - b[0])
+        .map(([frame, repeat]) => ({ frame, repeat }));
+  if (
+    !options.force &&
+    overrides.length === 0 &&
+    skippedFrames.length === 0 &&
+    holds.length === 0 &&
+    !frameSequence
+  ) {
     return null;
   }
   return {
@@ -540,6 +581,7 @@ export function buildFrameEdits(
     overrides,
     skippedFrames,
     holds,
+    ...(frameSequence ? { frameSequence } : {}),
   };
 }
 
@@ -565,6 +607,10 @@ export function frameEditsFromPlan(
   for (const hold of frameEdits.holds ?? []) {
     const repeat = clampHoldRepeat(hold.repeat);
     if (valid(hold.frame) && repeat >= MIN_HOLD_REPEAT) edits.holds[ms(hold.frame)] = repeat;
+  }
+  if (Array.isArray(frameEdits.frameSequence) && frameEdits.frameSequence.length > 0) {
+    const seq = frameEdits.frameSequence.filter(valid).map(ms);
+    if (seq.length > 0) edits.sequence = seq;
   }
   return edits;
 }

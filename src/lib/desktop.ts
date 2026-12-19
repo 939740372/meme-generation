@@ -176,6 +176,8 @@ export interface FrameEdits {
   overrides: FrameOverride[];
   skippedFrames: number[];
   holds: FrameHold[];
+  /** 可选自定义帧序列（源顺序帧号数组，支持删帧、跨位置复制粘贴与重排）。 */
+  frameSequence?: number[];
 }
 
 export interface ExtractedFrame {

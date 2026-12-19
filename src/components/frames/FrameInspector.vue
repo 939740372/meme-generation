@@ -72,6 +72,7 @@ import {
   formatFrameRangeLabel,
   frameDisplayNumber,
   frameExtraction,
+  hasCustomSequence,
   hasFrameEdits,
   keptFrameCount,
   layerFrameNumbers,
@@ -254,8 +255,8 @@ const selectionNote = computed(() => {
   const info = selectionInfo.value;
   if (!info) return "";
   return info.count > 1
-    ? `以下修改会写入所选 ${info.count} 帧；各帧取值不同时显示“多个值”。`
-    : "Shift+点击胶片条（或 Shift+←/→）可选择连续多帧。";
+    ? `以下修改会写入所选 ${info.count} 帧；可在胶片条直接复制、粘贴、拖动或按 Delete 删除。`
+    : "点击选帧 · Shift 连选 · ⌘/Ctrl 跳选 · 拖拽排序 · 右键更多操作。";
 });
 
 function clearSelectionEdits(): void {
@@ -351,6 +352,7 @@ function retryExtraction(): void {
       <!-- 帧时序：导出时跳过、定格倍数、输出摘要 -->
       <UiSection title="帧时序" :icon="Timer">
         <UiSwitch
+          v-if="!hasCustomSequence"
           :model-value="selectionInfo.skip === 'on'"
           size="sm"
           label-position="start"
@@ -363,6 +365,9 @@ function retryExtraction(): void {
             <UiBadge v-if="selectionInfo.skip === 'mixed'" size="sm" tone="info">多个值</UiBadge>
           </span>
         </UiSwitch>
+        <p v-else class="pane-note">
+          当前使用胶片条自定义帧序列，可直接在下方胶片条删除、复制粘贴或拖拽排序。
+        </p>
 
         <UiField label="定格" inline label-width="56px" :hint="holdHint">
           <template #default="{ id, hintId }">

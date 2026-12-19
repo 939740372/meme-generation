@@ -60,6 +60,7 @@ import {
   playbackSequence as buildPlaybackSequence,
   rangeToSpan,
   resolveFrameEdits,
+  resolveFrameSequence,
   roundHalfAwayFromZero,
   sampleFps,
   sanitizeAdjustments,
@@ -133,6 +134,34 @@ export const currentFrame = ref(0);
 export const selection = ref<{ start: number; end: number }>({ start: 0, end: 0 });
 /** Shift 扩展选区的锚点（源顺序帧号）。 */
 export const selectionAnchor = ref(0);
+
+/** 胶片条槽位（显示顺序）。 */
+export interface FilmSlot {
+  /** 在胶片条中的显示下标（0 起）。 */
+  slotIndex: number;
+  /** 指向的源顺序帧号（0..frameCount-1）。 */
+  sourceFrame: number;
+  /** 在源顺序序列中的下标（0 起）。 */
+  sourcePos: number;
+}
+
+/** 当前激活的胶片条槽位下标（显示顺序，0 起）。 */
+export const activeSlotIndex = ref(0);
+/** 胶片条 Shift 扩展选区锚点（显示顺序下标）。 */
+export const selectionAnchorSlot = ref(0);
+/** 当前选中的胶片条槽位下标列表（显示顺序，升序去重，支持不连续多选）。 */
+export const selectedSlots = ref<number[]>([0]);
+/** 帧剪贴板（按显示顺序存储已复制的源顺序帧号）。 */
+export const frameClipboard = ref<number[]>([]);
+
+interface SequenceUndoEntry {
+  edits: FrameEditsBySource;
+  activeSlot: number;
+  selected: number[];
+}
+
+const MAX_SEQUENCE_UNDO = 30;
+const sequenceUndoStack = ref<SequenceUndoEntry[]>([]);
 
 /** 逐帧编辑（源时间毫秒为键，草稿持久化），修改请用下方的选区编辑方法。 */
 export const frameEditsBySource = ref<FrameEditsBySource>(emptyFrameEdits());
@@ -318,12 +347,60 @@ export const resolvedFrameEdits = computed<ResolvedFrameEdits>(() =>
   resolveFrameEdits(frameEditsBySource.value, frameTiming.value),
 );
 
-const timingStats = computed(() => timingSummary(frameTiming.value.frameCount, resolvedFrameEdits.value));
+/** 胶片条自定义帧序列（源顺序帧号）；null 表示未编辑顺序、沿用原始 0..N-1。 */
+export const resolvedFrameSequence = computed<number[] | null>(() =>
+  resolveFrameSequence(frameEditsBySource.value, frameTiming.value),
+);
+
+/** 是否处于胶片条自定义帧序列模式（发生过删除、复制粘贴或重排）。 */
+export const hasCustomSequence = computed(() => resolvedFrameSequence.value !== null);
+
+/** 胶片条显示的全部槽位（按显示顺序排列：倒放时反向）。 */
+export const visibleSlots = computed<FilmSlot[]>(() => {
+  const seq = resolvedFrameSequence.value;
+  if (seq && seq.length > 0) {
+    const rev = isFrameReversed.value;
+    const len = seq.length;
+    const slots: FilmSlot[] = [];
+    for (let i = 0; i < len; i += 1) {
+      const sourcePos = rev ? len - 1 - i : i;
+      slots.push({ slotIndex: i, sourceFrame: seq[sourcePos], sourcePos });
+    }
+    return slots;
+  }
+  return frameDisplayOrder.value.map((sourceFrame, slotIndex) => ({
+    slotIndex,
+    sourceFrame,
+    sourcePos: sourceFrame,
+  }));
+});
+
+/** 胶片条当前显示的槽位总数。 */
+export const stripSlotCount = computed(() => visibleSlots.value.length);
+/** 当前已选中的胶片条槽位数。 */
+export const selectedSlotCount = computed(() => selectedSlots.value.length);
+/** 帧剪贴板中的帧数。 */
+export const frameClipboardCount = computed(() => frameClipboard.value.length);
+/** 是否有可撤销的胶片序列编辑步数。 */
+export const canUndoSequence = computed(() => sequenceUndoStack.value.length > 0);
+
+const timingStats = computed(() => {
+  const seq = resolvedFrameSequence.value;
+  if (seq && seq.length > 0) {
+    const resolved = resolvedFrameEdits.value;
+    let outputFrames = 0;
+    for (const k of seq) {
+      outputFrames += Math.max(1, resolved.holds.get(k)?.repeat ?? 1);
+    }
+    return { keptFrames: seq.length, outputFrames };
+  }
+  return timingSummary(frameTiming.value.frameCount, resolvedFrameEdits.value);
+});
 
 /** 存在任何逐帧编辑（含超出当前范围、暂不生效的编辑）。 */
 export const hasFrameEdits = computed(() => !isFrameEditsEmpty(frameEditsBySource.value));
 
-/** 保留帧数（帧数 − 生效的跳过帧数）。 */
+/** 保留帧数（帧数 − 生效的跳过帧数；自定义帧序列时等于序列槽位数）。 */
 export const keptFrameCount = computed(() => timingStats.value.keptFrames);
 
 /** 输出帧数 = 保留帧数 + Σ(定格 − 1)。 */
@@ -332,8 +409,9 @@ export const outputFrameCount = computed(() => timingStats.value.outputFrames);
 /** 输出时长（毫秒）。 */
 export const outputDurationMs = computed(() => outputFrameCount.value * frameStepMs.value);
 
-/** 存在生效的跳过或定格（MP4 原声提示用）。 */
+/** 存在生效的跳过、定格或自定义帧序列（MP4 原声提示用）。 */
 export const hasTimingEdits = computed(() => {
+  if (hasCustomSequence.value) return true;
   const maps = timingMaps(resolvedFrameEdits.value);
   return maps.skipped.size > 0 || maps.holds.size > 0;
 });
@@ -367,15 +445,38 @@ export const outOfRangeTextLayerCount = computed(() => {
     .length;
 });
 
-/** 输出顺序的播放序列（跳过的帧被排除、定格重复、倒放反序；每步 frameStepMs）。 */
-export const playbackSequence = computed<PlaybackStep[]>(() => {
+/** 带胶片条槽位下标的播放步。 */
+export interface StripPlaybackStep extends PlaybackStep {
+  slotIndex: number;
+}
+
+/** 输出顺序的播放序列（自定义序列按胶片条顺序播放；否则按跳帧/定格/倒放生成）。 */
+export const playbackSequence = computed<StripPlaybackStep[]>(() => {
+  const slots = visibleSlots.value;
+  const stepMs = frameStepMs.value;
+  if (hasCustomSequence.value) {
+    const resolved = resolvedFrameEdits.value;
+    const steps: StripPlaybackStep[] = [];
+    for (const slot of slots) {
+      const repeat = Math.max(1, resolved.holds.get(slot.sourceFrame)?.repeat ?? 1);
+      for (let r = 0; r < repeat; r += 1) {
+        steps.push({ frame: slot.sourceFrame, slotIndex: slot.slotIndex, durationMs: stepMs });
+      }
+    }
+    return steps;
+  }
   const maps = timingMaps(resolvedFrameEdits.value);
-  return buildPlaybackSequence(frameCount.value, {
+  const reverse = isFrameReversed.value;
+  const n = frameCount.value;
+  return buildPlaybackSequence(n, {
     skipped: maps.skipped,
     holds: maps.holds,
-    reverse: isFrameReversed.value,
-    frameDurationMs: frameStepMs.value,
-  });
+    reverse,
+    frameDurationMs: stepMs,
+  }).map((step) => ({
+    ...step,
+    slotIndex: displayIndex(step.frame, n, reverse),
+  }));
 });
 
 /**
@@ -388,14 +489,20 @@ function clipSourceWindowMs(): { lo: number; hi: number } {
   return { lo: Number(startSecs.value) * 1000 - margin, hi: Number(endSecs.value) * 1000 + margin };
 }
 
-/** 存在作用于当前片段的逐帧修改（跳过 / 定格 / 特效 / 单独画质）；超出范围、暂停生效的修改不算。 */
+/** 存在作用于当前片段的逐帧修改（跳过 / 定格 / 特效 / 单独画质 / 自定义序列）；超出范围、暂停生效的修改不算。 */
 const hasApplicableFrameEdits = computed(() => {
   if (exportFrameBasis.value) {
     const resolved = resolvedFrameEdits.value;
-    return resolved.overrides.size > 0 || resolved.skipped.size > 0 || resolved.holds.size > 0;
+    return (
+      hasCustomSequence.value ||
+      resolved.overrides.size > 0 ||
+      resolved.skipped.size > 0 ||
+      resolved.holds.size > 0
+    );
   }
   const { lo, hi } = clipSourceWindowMs();
   const edits = frameEditsBySource.value;
+  if (edits.sequence && edits.sequence.some((ms) => ms >= lo && ms <= hi)) return true;
   return [edits.overrides, edits.skipped, edits.holds].some((record) =>
     Object.keys(record).some((key) => {
       const ms = Number(key);
@@ -687,8 +794,20 @@ export const selectionInfo = computed<FrameSelectionInfo | null>(() => {
   const n = frameCount.value;
   // 抽帧中 / 失败 / 帧文件丢失时旧帧集不可见，不能再编辑它（检查器显示对应的空状态）
   if (n < 1 || !hasBrowsableFrames.value) return null;
-  const start = clampFrameIndex(selection.value.start, n);
-  const end = clampFrameIndex(selection.value.end, n);
+  const slots = visibleSlots.value;
+  const chosenSlots = selectedSlots.value.filter((idx) => idx >= 0 && idx < slots.length);
+  const uniqueSourceFrames =
+    chosenSlots.length > 0
+      ? Array.from(new Set(chosenSlots.map((idx) => slots[idx].sourceFrame))).sort((a, b) => a - b)
+      : (() => {
+          const s = clampFrameIndex(selection.value.start, n);
+          const e = clampFrameIndex(selection.value.end, n);
+          const list: number[] = [];
+          for (let k = Math.min(s, e); k <= Math.max(s, e); k += 1) list.push(k);
+          return list;
+        })();
+  const start = uniqueSourceFrames[0] ?? 0;
+  const end = uniqueSourceFrames[uniqueSourceFrames.length - 1] ?? start;
   const resolved = resolvedFrameEdits.value;
   const reverse = isFrameReversed.value;
   const global = globalAdjustments();
@@ -700,9 +819,9 @@ export const selectionInfo = computed<FrameSelectionInfo | null>(() => {
   const effects = new Set<FrameEffectChoice>();
   let lead: Required<ImageAdjustments> | null = null;
   const values: Required<ImageAdjustments>[] = [];
-  for (let k = start; k <= end; k += 1) {
+  for (const k of uniqueSourceFrames) {
     const edit = resolved.overrides.get(k)?.edit;
-    const isSkipped = resolved.skipped.has(k);
+    const isSkipped = !hasCustomSequence.value && resolved.skipped.has(k);
     if (isSkipped) skipped += 1;
     else holds.add(effectiveHoldRepeat(resolved, k));
     if (edit?.adjustments) {
@@ -713,27 +832,35 @@ export const selectionInfo = computed<FrameSelectionInfo | null>(() => {
     values.push(edit?.adjustments ?? global);
     if (edit || isSkipped || resolved.holds.has(k)) edited = true;
   }
-  const count = end - start + 1;
-  const a = displayIndex(start, n, reverse) + 1;
-  const b = displayIndex(end, n, reverse) + 1;
+  const slotCount = chosenSlots.length > 0 ? chosenSlots.length : uniqueSourceFrames.length;
+  const isContiguousSlots =
+    chosenSlots.length <= 1 || chosenSlots[chosenSlots.length - 1] - chosenSlots[0] + 1 === chosenSlots.length;
+  const fromNumber = chosenSlots.length > 0 ? chosenSlots[0] + 1 : Math.min(displayIndex(start, n, reverse) + 1, displayIndex(end, n, reverse) + 1);
+  const toNumber =
+    chosenSlots.length > 0
+      ? chosenSlots[chosenSlots.length - 1] + 1
+      : Math.max(displayIndex(start, n, reverse) + 1, displayIndex(end, n, reverse) + 1);
+  const label = isContiguousSlots
+    ? formatFrameRangeLabel(fromNumber, toNumber)
+    : `已选 ${slotCount} 帧（跳选）`;
   const startMs = frameSourceMs(start);
   const endMs = frameSourceMs(end);
   const adjustmentsMixed = ADJUSTMENT_KEYS.filter((key) => values.some((value) => value[key] !== values[0][key]));
   return {
     start,
     end,
-    count,
-    fromNumber: Math.min(a, b),
-    toNumber: Math.max(a, b),
-    label: formatFrameRangeLabel(a, b),
+    count: slotCount,
+    fromNumber,
+    toNumber,
+    label,
     startMs,
     endMs,
     timeLabel: start === end ? formatFrameTime(startMs) : `${formatFrameTime(startMs)} – ${formatFrameTime(endMs)}`,
-    skip: triState(skipped, count),
+    skip: triState(skipped, uniqueSourceFrames.length),
     hold: holds.size > 1 ? "mixed" : (holds.values().next().value ?? 1),
-    holdDisabled: skipped === count,
+    holdDisabled: skipped === uniqueSourceFrames.length,
     effect: effects.size > 1 ? "mixed" : (effects.values().next().value ?? "none"),
-    override: triState(overridden, count),
+    override: triState(overridden, uniqueSourceFrames.length),
     adjustments: { ...(lead ?? global) },
     adjustmentsMixed,
     hasEdits: edited,
@@ -1046,12 +1173,66 @@ function adoptFrameSet(result: FrameSetResult, job: ExtractionJob): void {
     currentFrame.value = remap(before.current);
     selectionAnchor.value = remap(before.anchor);
     selection.value = { start: Math.min(a, b), end: Math.max(a, b) };
+    syncSlotSelectionFromSource();
   } else {
     const first = displayIndex(0, result.frameCount, isFrameReversed.value);
     currentFrame.value = first;
     selectionAnchor.value = first;
     selection.value = { start: first, end: first };
+    activeSlotIndex.value = 0;
+    selectionAnchorSlot.value = 0;
+    selectedSlots.value = result.frameCount > 0 ? [0] : [];
   }
+}
+
+function syncSlotSelectionFromSource(): void {
+  const slots = visibleSlots.value;
+  if (slots.length === 0) {
+    activeSlotIndex.value = 0;
+    selectionAnchorSlot.value = 0;
+    selectedSlots.value = [];
+    return;
+  }
+  const activeIdx = slots.findIndex((s) => s.sourceFrame === currentFrame.value);
+  const clampedActive = activeIdx >= 0 ? activeIdx : 0;
+  const anchorIdx = slots.findIndex((s) => s.sourceFrame === selectionAnchor.value);
+  activeSlotIndex.value = clampedActive;
+  selectionAnchorSlot.value = anchorIdx >= 0 ? anchorIdx : clampedActive;
+  const matched: number[] = [];
+  for (const s of slots) {
+    if (s.sourceFrame >= selection.value.start && s.sourceFrame <= selection.value.end) {
+      matched.push(s.slotIndex);
+    }
+  }
+  selectedSlots.value = matched.length > 0 ? matched : [clampedActive];
+}
+
+function syncSourceSelectionFromSlots(): void {
+  const slots = visibleSlots.value;
+  if (slots.length === 0) {
+    currentFrame.value = 0;
+    selectionAnchor.value = 0;
+    selection.value = { start: 0, end: 0 };
+    return;
+  }
+  const active = clampFrameIndex(activeSlotIndex.value, slots.length);
+  activeSlotIndex.value = active;
+  const valid = Array.from(
+    new Set(selectedSlots.value.filter((i) => i >= 0 && i < slots.length)),
+  ).sort((a, b) => a - b);
+  selectedSlots.value = valid.length > 0 ? valid : [active];
+  const anchorSlot = clampFrameIndex(selectionAnchorSlot.value, slots.length);
+  selectionAnchorSlot.value = anchorSlot;
+
+  const activeSource = slots[active].sourceFrame;
+  const anchorSource = slots[anchorSlot].sourceFrame;
+  const sources = selectedSlots.value.map((i) => slots[i].sourceFrame);
+  currentFrame.value = activeSource;
+  selectionAnchor.value = anchorSource;
+  selection.value = {
+    start: Math.min(...sources),
+    end: Math.max(...sources),
+  };
 }
 
 function clampSelectionToFrameSet(): void {
@@ -1061,6 +1242,7 @@ function clampSelectionToFrameSet(): void {
   currentFrame.value = clampFrameIndex(currentFrame.value, n);
   selectionAnchor.value = clampFrameIndex(selectionAnchor.value, n);
   selection.value = { start: Math.min(a, b), end: Math.max(a, b) };
+  syncSlotSelectionFromSource();
 }
 
 /** 释放当前帧集目录（release_frames）并清空帧集。 */
@@ -1096,7 +1278,14 @@ export function resetFrameEditor(options: { clearEdits?: boolean } = {}): void {
   currentFrame.value = 0;
   selectionAnchor.value = 0;
   selection.value = { start: 0, end: 0 };
-  if (options.clearEdits !== false) frameEditsBySource.value = emptyFrameEdits();
+  activeSlotIndex.value = 0;
+  selectionAnchorSlot.value = 0;
+  selectedSlots.value = [0];
+  if (options.clearEdits !== false) {
+    frameEditsBySource.value = emptyFrameEdits();
+    sequenceUndoStack.value = [];
+    frameClipboard.value = [];
+  }
 }
 
 /** 帧图片加载失败（抽帧目录被外部删除）：舞台显示失败占位与“重新抽帧”。 */
@@ -1115,12 +1304,66 @@ export function reportFrameImageError(): void {
  * 选区与导航
  * ======================================================================== */
 
-/** 点击选择帧 k；extend（Shift+点击）时从锚点扩展选区。会暂停逐帧播放。 */
+/** 点击选择胶片条槽位；extend（Shift）扩展连续区间；toggle（Cmd/Ctrl）跳选或取消单个槽位。 */
+export function selectSlot(slotIndex: number, options: { extend?: boolean; toggle?: boolean } = {}): void {
+  const slots = visibleSlots.value;
+  if (slots.length < 1 || !hasBrowsableFrames.value) return;
+  pauseFrames();
+  const target = clampFrameIndex(slotIndex, slots.length);
+  if (options.toggle) {
+    const set = new Set(selectedSlots.value);
+    if (set.has(target)) {
+      if (set.size > 1) {
+        set.delete(target);
+        const remaining = Array.from(set).sort((a, b) => a - b);
+        selectedSlots.value = remaining;
+        const nextActive = remaining[remaining.length - 1];
+        activeSlotIndex.value = nextActive;
+        selectionAnchorSlot.value = nextActive;
+      }
+    } else {
+      set.add(target);
+      selectedSlots.value = Array.from(set).sort((a, b) => a - b);
+      activeSlotIndex.value = target;
+      selectionAnchorSlot.value = target;
+    }
+  } else if (options.extend) {
+    const anchor = clampFrameIndex(selectionAnchorSlot.value, slots.length);
+    const lo = Math.min(anchor, target);
+    const hi = Math.max(anchor, target);
+    const range: number[] = [];
+    for (let i = lo; i <= hi; i += 1) range.push(i);
+    selectedSlots.value = range;
+    activeSlotIndex.value = target;
+  } else {
+    selectedSlots.value = [target];
+    activeSlotIndex.value = target;
+    selectionAnchorSlot.value = target;
+  }
+  syncSourceSelectionFromSlots();
+}
+
+/** 全选当前胶片条的全部槽位（Cmd/Ctrl + A）。 */
+export function selectAllSlots(): void {
+  const slots = visibleSlots.value;
+  if (slots.length < 1 || !hasBrowsableFrames.value) return;
+  pauseFrames();
+  selectedSlots.value = slots.map((s) => s.slotIndex);
+  syncSourceSelectionFromSlots();
+}
+
+/** 点击选择帧 k（源顺序帧号）；extend（Shift+点击）时从锚点扩展选区。会暂停逐帧播放。 */
 export function selectFrame(k: number, options: { extend?: boolean } = {}): void {
   const n = frameCount.value;
   if (n < 1 || !hasBrowsableFrames.value) return;
-  pauseFrames();
+  const slots = visibleSlots.value;
   const target = clampFrameIndex(k, n);
+  const slotIdx = slots.findIndex((s) => s.sourceFrame === target);
+  if (slotIdx >= 0) {
+    selectSlot(slotIdx, { extend: options.extend });
+    return;
+  }
+  pauseFrames();
   if (options.extend) {
     const anchor = clampFrameIndex(selectionAnchor.value, n);
     selection.value = { start: Math.min(anchor, target), end: Math.max(anchor, target) };
@@ -1129,35 +1372,36 @@ export function selectFrame(k: number, options: { extend?: boolean } = {}): void
     selection.value = { start: target, end: target };
   }
   currentFrame.value = target;
+  syncSlotSelectionFromSource();
 }
 
-/** 按显示顺序移动当前帧（← = −1，→ = +1）；extend（Shift）时扩展选区。 */
+/** 按显示顺序移动当前槽位（← = −1，→ = +1）；extend（Shift）时扩展选区。 */
 export function stepFrame(delta: number, options: { extend?: boolean } = {}): void {
-  const n = frameCount.value;
-  if (n < 1 || !hasBrowsableFrames.value) return;
-  const reverse = isFrameReversed.value;
-  const target = clampFrameIndex(displayIndex(currentFrame.value, n, reverse) + Math.trunc(delta), n);
-  selectFrame(displayIndex(target, n, reverse), options);
+  const slots = visibleSlots.value;
+  if (slots.length < 1 || !hasBrowsableFrames.value) return;
+  const target = clampFrameIndex(activeSlotIndex.value + Math.trunc(delta), slots.length);
+  selectSlot(target, options);
 }
 
 /** 首帧（显示顺序第 1 帧，Home）。 */
 export function goToFirstFrame(options: { extend?: boolean } = {}): void {
-  const n = frameCount.value;
-  if (n < 1 || !hasBrowsableFrames.value) return;
-  selectFrame(displayIndex(0, n, isFrameReversed.value), options);
+  if (visibleSlots.value.length < 1 || !hasBrowsableFrames.value) return;
+  selectSlot(0, options);
 }
 
 /** 末帧（显示顺序最后一帧，End）。 */
 export function goToLastFrame(options: { extend?: boolean } = {}): void {
-  const n = frameCount.value;
-  if (n < 1 || !hasBrowsableFrames.value) return;
-  selectFrame(displayIndex(n - 1, n, isFrameReversed.value), options);
+  const len = visibleSlots.value.length;
+  if (len < 1 || !hasBrowsableFrames.value) return;
+  selectSlot(len - 1, options);
 }
 
-/** 选区收拢到当前帧。 */
+/** 选区收拢到当前槽位。 */
 export function collapseSelection(): void {
-  selectionAnchor.value = currentFrame.value;
-  selection.value = { start: currentFrame.value, end: currentFrame.value };
+  const active = clampFrameIndex(activeSlotIndex.value, visibleSlots.value.length);
+  selectedSlots.value = visibleSlots.value.length > 0 ? [active] : [];
+  selectionAnchorSlot.value = active;
+  syncSourceSelectionFromSlots();
 }
 
 /** Esc（逐帧模式，弹出层已由控件库处理）：依次退出精确渲染 → 选区收拢到当前帧。返回是否处理了按键。 */
@@ -1167,11 +1411,205 @@ export function handleFrameEscape(): boolean {
     dismissExactPreview();
     return true;
   }
-  if (selection.value.start !== selection.value.end) {
+  if (selectedSlots.value.length > 1 || selection.value.start !== selection.value.end) {
     collapseSelection();
     return true;
   }
   return false;
+}
+
+/* ==========================================================================
+ * 胶片条帧序列操作（删除 / 复制 / 粘贴到前·后 / 原地复制 / 拖拽排序 / 撤销 / 重置）
+ * ======================================================================== */
+
+function pushSequenceUndo(): void {
+  sequenceUndoStack.value = [
+    ...sequenceUndoStack.value.slice(-(MAX_SEQUENCE_UNDO - 1)),
+    {
+      edits: cloneFrameEdits(frameEditsBySource.value),
+      activeSlot: activeSlotIndex.value,
+      selected: [...selectedSlots.value],
+    },
+  ];
+}
+
+function targetSlotIndices(explicitSlot?: number): number[] {
+  const len = visibleSlots.value.length;
+  if (len < 1) return [];
+  if (explicitSlot !== undefined) {
+    const clamped = clampFrameIndex(explicitSlot, len);
+    if (!selectedSlots.value.includes(clamped)) return [clamped];
+  }
+  const valid = selectedSlots.value.filter((i) => i >= 0 && i < len).sort((a, b) => a - b);
+  return valid.length > 0 ? valid : [clampFrameIndex(activeSlotIndex.value, len)];
+}
+
+function commitDisplaySequence(
+  nextDisplayFrames: number[],
+  nextActiveSlot: number,
+  nextSelectedSlots: number[],
+): boolean {
+  const timing = editTiming();
+  if (!timing) return false;
+  if (nextDisplayFrames.length < 1) {
+    showToast("至少需要保留 1 帧，不能删除全部帧", "error");
+    return false;
+  }
+  // 校验含定格展开后的总输出帧数不超过上限
+  const resolved = resolvedFrameEdits.value;
+  let totalOutput = 0;
+  for (const k of nextDisplayFrames) {
+    totalOutput += Math.max(1, resolved.holds.get(k)?.repeat ?? 1);
+  }
+  if (totalOutput > MAX_OUTPUT_FRAMES) {
+    showToast(`操作后导出总帧数将达到 ${totalOutput}，超过 ${MAX_OUTPUT_FRAMES} 帧上限`, "error");
+    return false;
+  }
+  pauseFrames();
+  pushSequenceUndo();
+
+  const sourceOrder = isFrameReversed.value ? [...nextDisplayFrames].reverse() : nextDisplayFrames;
+  const nextEdits = cloneFrameEdits(frameEditsBySource.value);
+  nextEdits.sequence = sourceOrder.map((k) => sourceMsForFrame(timing.startSecs, k, timing.sampleFps));
+  // 删除的帧已从序列移除，清空旧的 skipped 标记避免混淆
+  nextEdits.skipped = {};
+  commitEdits(nextEdits);
+
+  const clampedActive = clampFrameIndex(nextActiveSlot, nextDisplayFrames.length);
+  const clampedSelected = Array.from(
+    new Set(nextSelectedSlots.filter((i) => i >= 0 && i < nextDisplayFrames.length)),
+  ).sort((a, b) => a - b);
+  activeSlotIndex.value = clampedActive;
+  selectionAnchorSlot.value = clampedActive;
+  selectedSlots.value = clampedSelected.length > 0 ? clampedSelected : [clampedActive];
+  syncSourceSelectionFromSlots();
+  return true;
+}
+
+/** 复制所选帧（或指定单帧）到帧剪贴板（按显示顺序）。 */
+export function copySelectedSlots(explicitSlot?: number): number {
+  const slots = visibleSlots.value;
+  if (slots.length < 1 || !hasBrowsableFrames.value) return 0;
+  const indices = targetSlotIndices(explicitSlot);
+  if (indices.length === 0) return 0;
+  frameClipboard.value = indices.map((i) => slots[i].sourceFrame);
+  showToast(`已复制 ${frameClipboard.value.length} 帧，选择目标位置后可粘贴到前或后`);
+  return frameClipboard.value.length;
+}
+
+/** 将帧剪贴板内容粘贴到当前帧（或指定槽位）之前或之后。 */
+export function pasteClipboardSlots(position: "before" | "after", targetSlot?: number): boolean {
+  const slots = visibleSlots.value;
+  const clip = frameClipboard.value;
+  if (slots.length < 1 || !hasBrowsableFrames.value) return false;
+  if (clip.length === 0) {
+    showToast("剪贴板为空，请先复制要插入的帧", "info");
+    return false;
+  }
+  const anchor = clampFrameIndex(targetSlot ?? activeSlotIndex.value, slots.length);
+  const insertAt = position === "before" ? anchor : anchor + 1;
+  const next = slots.map((s) => s.sourceFrame);
+  next.splice(insertAt, 0, ...clip);
+  const pastedSelection = Array.from({ length: clip.length }, (_, offset) => insertAt + offset);
+  if (!commitDisplaySequence(next, insertAt, pastedSelection)) return false;
+  showToast(`已粘贴 ${clip.length} 帧到第 ${anchor + 1} 帧${position === "before" ? "之前" : "之后"}`);
+  return true;
+}
+
+/** 原地复制所选帧（或指定槽位）并紧跟在选区之后插入。 */
+export function duplicateSelectedSlots(explicitSlot?: number): boolean {
+  const slots = visibleSlots.value;
+  if (slots.length < 1 || !hasBrowsableFrames.value) return false;
+  const indices = targetSlotIndices(explicitSlot);
+  if (indices.length === 0) return false;
+  const copied = indices.map((i) => slots[i].sourceFrame);
+  const insertAt = indices[indices.length - 1] + 1;
+  const next = slots.map((s) => s.sourceFrame);
+  next.splice(insertAt, 0, ...copied);
+  const duplicatedSelection = Array.from({ length: copied.length }, (_, offset) => insertAt + offset);
+  if (!commitDisplaySequence(next, insertAt, duplicatedSelection)) return false;
+  showToast(`已原地复制 ${copied.length} 帧`);
+  return true;
+}
+
+/** 删除所选帧（或指定槽位）；至少保留 1 帧。 */
+export function deleteSelectedSlots(explicitSlot?: number): boolean {
+  const slots = visibleSlots.value;
+  if (slots.length < 1 || !hasBrowsableFrames.value) return false;
+  const indices = targetSlotIndices(explicitSlot);
+  if (indices.length === 0) return false;
+  const removeSet = new Set(indices);
+  const next = slots.filter((s) => !removeSet.has(s.slotIndex)).map((s) => s.sourceFrame);
+  if (next.length < 1) {
+    showToast("至少需要保留 1 帧，不能删除全部帧", "error");
+    return false;
+  }
+  const nextActive = Math.min(indices[0], next.length - 1);
+  if (!commitDisplaySequence(next, nextActive, [nextActive])) return false;
+  showToast(`已删除 ${indices.length} 帧（可撤销）`);
+  return true;
+}
+
+/** 将所选帧（或指定槽位）作为一个整体移动到 insertBeforeIndex 位置（用于拖拽排序与移至首/尾）。 */
+export function moveSelectedSlotsTo(insertBeforeIndex: number, explicitSlot?: number): boolean {
+  const slots = visibleSlots.value;
+  if (slots.length < 2 || !hasBrowsableFrames.value) return false;
+  const indices = targetSlotIndices(explicitSlot);
+  if (indices.length === 0 || indices.length >= slots.length) return false;
+
+  const clampedTarget = Math.max(0, Math.min(slots.length, Math.round(insertBeforeIndex)));
+  const movingSet = new Set(indices);
+  const movingFrames = indices.map((i) => slots[i].sourceFrame);
+  const remaining: number[] = [];
+  let adjustedInsert = clampedTarget;
+  for (let i = 0; i < slots.length; i += 1) {
+    if (movingSet.has(i)) {
+      if (i < clampedTarget) adjustedInsert -= 1;
+    } else {
+      remaining.push(slots[i].sourceFrame);
+    }
+  }
+  const next = [...remaining];
+  next.splice(adjustedInsert, 0, ...movingFrames);
+  // 若移动后序列未变化，不写入撤销栈
+  if (next.every((frame, i) => frame === slots[i].sourceFrame)) return false;
+
+  const movedSelection = Array.from({ length: movingFrames.length }, (_, offset) => adjustedInsert + offset);
+  if (!commitDisplaySequence(next, adjustedInsert, movedSelection)) return false;
+  return true;
+}
+
+/** 撤销上一步胶片条帧序列操作（Cmd/Ctrl + Z）。 */
+export function undoSequenceEdit(): boolean {
+  const prev = sequenceUndoStack.value[sequenceUndoStack.value.length - 1];
+  if (!prev) return false;
+  pauseFrames();
+  sequenceUndoStack.value = sequenceUndoStack.value.slice(0, -1);
+  commitEdits(prev.edits);
+  const len = visibleSlots.value.length;
+  activeSlotIndex.value = clampFrameIndex(prev.activeSlot, len);
+  selectionAnchorSlot.value = activeSlotIndex.value;
+  selectedSlots.value = prev.selected.filter((i) => i >= 0 && i < len);
+  if (selectedSlots.value.length === 0 && len > 0) selectedSlots.value = [activeSlotIndex.value];
+  syncSourceSelectionFromSlots();
+  showToast("已撤销上一步帧操作");
+  return true;
+}
+
+/** 恢复原始帧顺序（清除胶片条删除/复制/排序记录，保留单帧特效与画质，可撤销）。 */
+export function resetFrameSequence(): boolean {
+  if (!hasCustomSequence.value) return false;
+  pauseFrames();
+  pushSequenceUndo();
+  const nextEdits = cloneFrameEdits(frameEditsBySource.value);
+  delete nextEdits.sequence;
+  commitEdits(nextEdits);
+  activeSlotIndex.value = 0;
+  selectionAnchorSlot.value = 0;
+  selectedSlots.value = visibleSlots.value.length > 0 ? [0] : [];
+  syncSourceSelectionFromSlots();
+  showToast("已恢复原始帧顺序");
+  return true;
 }
 
 /* ==========================================================================
@@ -1204,11 +1642,23 @@ function playbackPositionOf(steps: PlaybackStep[], frame: number): number {
   return after < 0 ? steps.length - 1 : after - 1;
 }
 
-/** 播放中当前帧前进：选区随之收拢到当前帧，暂停后检查器与编辑作用于画面上的帧。 */
-function showPlaybackFrame(frame: number): void {
+/** 播放中当前帧前进：选区随之收拢到当前槽位，暂停后检查器与编辑作用于画面上的帧。 */
+function showPlaybackFrame(frame: number, slotIndex?: number): void {
   currentFrame.value = frame;
   selectionAnchor.value = frame;
   if (selection.value.start !== frame || selection.value.end !== frame) selection.value = { start: frame, end: frame };
+  const slots = visibleSlots.value;
+  if (slots.length > 0) {
+    const resolvedSlot =
+      slotIndex !== undefined && slotIndex >= 0 && slotIndex < slots.length
+        ? slotIndex
+        : Math.max(0, slots.findIndex((s) => s.sourceFrame === frame));
+    activeSlotIndex.value = resolvedSlot;
+    selectionAnchorSlot.value = resolvedSlot;
+    if (selectedSlots.value.length !== 1 || selectedSlots.value[0] !== resolvedSlot) {
+      selectedSlots.value = [resolvedSlot];
+    }
+  }
 }
 
 function playbackTick(): void {
@@ -1219,9 +1669,13 @@ function playbackTick(): void {
     pauseFrames();
     return;
   }
-  if (steps[playbackPosition]?.frame !== currentFrame.value) {
-    // 播放中修改了跳过/定格：按当前帧重新对齐
-    playbackPosition = playbackPositionOf(steps, currentFrame.value);
+  if (
+    steps[playbackPosition]?.frame !== currentFrame.value ||
+    (hasCustomSequence.value && steps[playbackPosition]?.slotIndex !== activeSlotIndex.value)
+  ) {
+    // 播放中修改了跳过/定格/帧序列：按当前槽位或当前帧重新对齐
+    const bySlot = steps.findIndex((step) => step.slotIndex === activeSlotIndex.value);
+    playbackPosition = bySlot >= 0 ? bySlot : playbackPositionOf(steps, currentFrame.value);
   }
   let next = playbackPosition + 1;
   if (next >= steps.length) {
@@ -1232,7 +1686,7 @@ function playbackTick(): void {
     next = 0;
   }
   playbackPosition = next;
-  showPlaybackFrame(steps[next].frame);
+  showPlaybackFrame(steps[next].frame, steps[next].slotIndex);
   // 后台标签页被节流后不补放积压的帧
   nextStepAt = Math.max(nextStepAt, now() - 250) + steps[next].durationMs;
   schedulePlaybackTick();
@@ -1245,18 +1699,25 @@ export function playFrames(): void {
   dismissExactPreview();
   if (playbackTimer) clearTimeout(playbackTimer);
   const current = currentFrame.value;
+  const curSlot = activeSlotIndex.value;
   let position: number;
-  if (current === steps[steps.length - 1].frame) {
+  if (
+    hasCustomSequence.value
+      ? curSlot === steps[steps.length - 1].slotIndex
+      : current === steps[steps.length - 1].frame
+  ) {
     // 停在输出末帧：从头播放
     position = 0;
   } else {
-    const exact = steps.findIndex((step) => step.frame === current);
+    const exact = hasCustomSequence.value
+      ? steps.findIndex((step) => step.slotIndex === curSlot)
+      : steps.findIndex((step) => step.frame === current);
     // 当前帧被跳过：从显示顺序上的后一帧开始（后面没有可播放帧时从头开始）
     position = exact >= 0 ? exact : (playbackPositionOf(steps, current) + 1) % steps.length;
   }
   playbackPosition = position;
   isFramePlaying.value = true;
-  showPlaybackFrame(steps[position].frame);
+  showPlaybackFrame(steps[position].frame, steps[position].slotIndex);
   nextStepAt = now() + steps[position].durationMs;
   schedulePlaybackTick();
 }
@@ -1281,6 +1742,14 @@ export function toggleFramePlayback(): void {
  * ======================================================================== */
 
 function selectionFrames(): number[] {
+  const slots = visibleSlots.value;
+  if (slots.length > 0 && selectedSlots.value.length > 0) {
+    const unique = new Set<number>();
+    for (const idx of selectedSlots.value) {
+      if (idx >= 0 && idx < slots.length) unique.add(slots[idx].sourceFrame);
+    }
+    if (unique.size > 0) return Array.from(unique).sort((a, b) => a - b);
+  }
   const n = frameCount.value;
   if (n < 1) return [];
   const start = clampFrameIndex(selection.value.start, n);

@@ -6,26 +6,50 @@
 // - 右：输出摘要“输出 M 帧 · X.XX 秒”（跳过、定格、变速之后），有修改时“已修改 K 帧”徽标。
 // 播放按输出节奏进行（state/frames.ts 的 playbackSequence 与定时器）；本组件卸载时停止播放。
 import { computed, onBeforeUnmount } from "vue";
-import { Pause, Play, Repeat, SkipBack, SkipForward, StepBack, StepForward } from "@lucide/vue";
-import { UiBadge, UiIconButton, vTooltip } from "@/components/ui";
 import {
-  currentFrame,
+  ArrowLeftToLine,
+  ArrowRightToLine,
+  Copy,
+  CopyPlus,
+  Pause,
+  Play,
+  Repeat,
+  RotateCcw,
+  SkipBack,
+  SkipForward,
+  StepBack,
+  StepForward,
+  Trash2,
+  Undo2,
+} from "@lucide/vue";
+import { UiBadge, UiButton, UiIconButton, vTooltip } from "@/components/ui";
+import {
+  activeSlotIndex,
+  canUndoSequence,
+  copySelectedSlots,
   currentFrameSourceMs,
+  deleteSelectedSlots,
+  duplicateSelectedSlots,
   editedFrameCount,
   formatFrameTime,
-  frameCount,
-  frameDisplayNumber,
+  frameClipboardCount,
   frameLoop,
   goToFirstFrame,
   goToLastFrame,
+  hasBrowsableFrames,
+  hasCustomSequence,
   isFramePlaying,
   outputDurationMs,
   outputFrameCount,
+  pasteClipboardSlots,
   pauseFrames,
   playbackSequence,
+  resetFrameSequence,
+  selectedSlotCount,
   stepFrame,
+  stripSlotCount,
   toggleFramePlayback,
-  hasBrowsableFrames,
+  undoSequenceEdit,
 } from "@/state";
 
 /** 有可浏览的帧集（抽帧中与失败时禁用 / 显示占位）。 */
@@ -34,10 +58,12 @@ const hasFrames = hasBrowsableFrames;
 /** 全部帧被跳过时没有可播放的输出帧（state 会阻止，这里兜底）。 */
 const canPlay = computed(() => hasFrames.value && (isFramePlaying.value || playbackSequence.value.length > 0));
 
-const currentNumber = computed(() => (hasFrames.value ? String(frameDisplayNumber(currentFrame.value)) : "—"));
-const totalLabel = computed(() => (hasFrames.value ? String(frameCount.value) : "—"));
+const currentNumber = computed(() => (hasFrames.value ? String(activeSlotIndex.value + 1) : "—"));
+const totalLabel = computed(() => (hasFrames.value ? String(stripSlotCount.value) : "—"));
 const timeLabel = computed(() => (hasFrames.value ? formatFrameTime(currentFrameSourceMs.value) : "—"));
 const outputSeconds = computed(() => (outputDurationMs.value / 1000).toFixed(2));
+const canDelete = computed(() => hasFrames.value && stripSlotCount.value > 1);
+const canPaste = computed(() => hasFrames.value && frameClipboardCount.value > 0);
 
 function toggleLoop(): void {
   frameLoop.value = !frameLoop.value;
@@ -103,6 +129,69 @@ onBeforeUnmount(() => {
       />
       <span class="ft-divider" aria-hidden="true"></span>
       <UiIconButton size="sm" label="循环播放" :icon="Repeat" :pressed="frameLoop" @click="toggleLoop" />
+      <span class="ft-divider" aria-hidden="true"></span>
+
+      <!-- 胶片条帧序列直接操作：复制 / 粘贴到前·后 / 原地复制 / 删除 / 撤销 / 恢复原序 -->
+      <div class="ft-edit-group" role="group" aria-label="帧序列操作">
+        <UiIconButton
+          size="sm"
+          :label="`复制所选 ${selectedSlotCount} 帧`"
+          shortcut="⌘C"
+          :icon="Copy"
+          :disabled="!hasFrames"
+          @click="copySelectedSlots()"
+        />
+        <UiIconButton
+          size="sm"
+          :label="frameClipboardCount > 0 ? `粘贴 ${frameClipboardCount} 帧到当前帧之前` : '粘贴到当前帧之前（请先复制帧）'"
+          :icon="ArrowLeftToLine"
+          :disabled="!canPaste"
+          @click="pasteClipboardSlots('before')"
+        />
+        <UiIconButton
+          size="sm"
+          :label="frameClipboardCount > 0 ? `粘贴 ${frameClipboardCount} 帧到当前帧之后` : '粘贴到当前帧之后（请先复制帧）'"
+          shortcut="⌘V"
+          :icon="ArrowRightToLine"
+          :disabled="!canPaste"
+          @click="pasteClipboardSlots('after')"
+        />
+        <UiIconButton
+          size="sm"
+          :label="`原地复制所选 ${selectedSlotCount} 帧`"
+          shortcut="⌘D"
+          :icon="CopyPlus"
+          :disabled="!hasFrames"
+          @click="duplicateSelectedSlots()"
+        />
+        <UiIconButton
+          size="sm"
+          variant="danger-ghost"
+          :label="`删除所选 ${selectedSlotCount} 帧`"
+          shortcut="⌫"
+          :icon="Trash2"
+          :disabled="!canDelete"
+          @click="deleteSelectedSlots()"
+        />
+        <UiIconButton
+          size="sm"
+          label="撤销上一步帧操作"
+          shortcut="⌘Z"
+          :icon="Undo2"
+          :disabled="!canUndoSequence"
+          @click="undoSequenceEdit()"
+        />
+        <UiButton
+          v-if="hasCustomSequence"
+          v-tooltip="'恢复为抽帧时的原始顺序'"
+          size="sm"
+          variant="ghost"
+          :icon="RotateCcw"
+          @click="resetFrameSequence()"
+        >
+          恢复原序
+        </UiButton>
+      </div>
     </div>
 
     <div class="ft-position" :class="{ 'is-empty': !hasFrames }">
@@ -111,15 +200,24 @@ onBeforeUnmount(() => {
         <span class="ft-counter__sep">/</span>
         <span class="ft-counter__total">{{ totalLabel }}</span> 帧
       </span>
-      <span v-tooltip="'当前帧在源视频中的时间'" class="ft-time">{{ timeLabel }}</span>
+      <span v-tooltip="'当前帧在源文件中的时间'" class="ft-time">{{ timeLabel }}</span>
+      <UiBadge v-if="hasFrames && selectedSlotCount > 1" size="sm" tone="info">
+        已选 {{ selectedSlotCount }} 帧
+      </UiBadge>
+      <UiBadge v-if="hasFrames && frameClipboardCount > 0" size="sm" tone="neutral">
+        剪贴板 {{ frameClipboardCount }} 帧
+      </UiBadge>
     </div>
 
     <div class="ft-summary">
-      <span v-if="hasFrames" v-tooltip="'跳过、定格与变速之后的导出帧数和时长'" class="ft-output">
+      <span v-if="hasFrames" v-tooltip="'删除、复制、定格与变速之后的导出帧数和时长'" class="ft-output">
         输出 <span class="ft-output__value">{{ outputFrameCount }}</span> 帧 ·
         <span class="ft-output__value">{{ outputSeconds }}</span> 秒
       </span>
-      <UiBadge v-if="hasFrames && editedFrameCount > 0" class="ft-edited" tone="accent" size="sm">
+      <UiBadge v-if="hasFrames && hasCustomSequence" class="ft-edited" tone="accent" size="sm">
+        已重排
+      </UiBadge>
+      <UiBadge v-else-if="hasFrames && editedFrameCount > 0" class="ft-edited" tone="accent" size="sm">
         已修改 {{ editedFrameCount }} 帧
       </UiBadge>
     </div>
@@ -154,6 +252,12 @@ onBeforeUnmount(() => {
   height: 16px;
   margin: 0 var(--space-1);
   background: var(--border-default);
+}
+
+.ft-edit-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
 }
 
 /* ---------- 帧位置 ---------- */
