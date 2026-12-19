@@ -1,0 +1,93 @@
+/*
+ * 表情工坊 · 设计令牌（Design Tokens）
+ *
+ * 来源：docs/features/modern-desktop-ui/design.md §8.1（逐项一致，勿随意改值）。
+ * 规则：组件样式只引用这些变量，禁止出现裸色值
+ *（画布内用户内容颜色、棋盘格等功能性颜色除外）。
+ */
+:root {
+  color-scheme: dark;
+
+  /* 表面层级：由深到浅 */
+  --surface-0: #0b0c0f;      /* 窗口底色 */
+  --surface-1: #121418;      /* 面板：顶栏、导轨、检查器、素材面板、状态栏 */
+  --surface-2: #181b20;      /* 面板内卡片/分组、弹出层 */
+  --surface-3: #20242b;      /* 控件底色：输入框、次级按钮 */
+  --surface-4: #282d35;      /* 控件 hover */
+  --surface-5: #30353f;      /* 控件 active / 按下 */
+  --surface-stage: #08090b;  /* 画布凹槽 */
+  --scrim: rgba(5, 6, 8, 0.62);
+
+  /* 描边 */
+  --border-subtle: rgba(255, 255, 255, 0.05);
+  --border-default: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.14);
+
+  /* 文本 */
+  --text-1: #eceef2;   /* 主要 */
+  --text-2: #a4aab6;   /* 次要 */
+  --text-3: #6e7581;   /* 辅助/占位 */
+  --text-4: #4a505b;   /* 禁用 */
+  --text-on-accent: #ffffff;
+
+  /* 强调色（唯一品牌色：靛紫） */
+  --accent: #7c6cff;
+  --accent-hover: #8d7fff;
+  --accent-active: #6a5af0;
+  --accent-text: #b4abff;
+  --accent-soft: rgba(124, 108, 255, 0.16);
+  --accent-softer: rgba(124, 108, 255, 0.09);
+  --accent-ring: rgba(124, 108, 255, 0.5);
+  --brand-gradient: linear-gradient(135deg, #9a8cff 0%, #7c6cff 45%, #d66bff 100%);
+
+  /* 语义色 */
+  --success: #3ecf8e;  --success-soft: rgba(62, 207, 142, 0.14);
+  --warning: #f5b840;  --warning-soft: rgba(245, 184, 64, 0.14);
+  --danger: #f2555a;   --danger-hover: #ff6a6f; --danger-soft: rgba(242, 85, 90, 0.14);
+  --info: #4fa3ff;     --info-soft: rgba(79, 163, 255, 0.14);
+
+  /* 字体 */
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI",
+    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC",
+    "Source Han Sans SC", sans-serif;
+  --font-mono: "SF Mono", ui-monospace, "Cascadia Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  --fs-xs: 11px;  --fs-sm: 12px;  --fs-md: 13px;  --fs-lg: 14px;  --fs-xl: 16px;  --fs-2xl: 20px;
+  --fw-regular: 400;  --fw-medium: 500;  --fw-semibold: 600;
+  --lh-tight: 1.25;  --lh-normal: 1.45;
+
+  /* 间距（4px 栅格） */
+  --space-0-5: 2px; --space-1: 4px; --space-1-5: 6px; --space-2: 8px; --space-2-5: 10px;
+  --space-3: 12px;  --space-4: 16px; --space-5: 20px;  --space-6: 24px; --space-8: 32px;
+
+  /* 圆角 */
+  --radius-xs: 4px; --radius-sm: 6px; --radius-md: 8px; --radius-lg: 12px; --radius-full: 999px;
+
+  /* 控件高度 */
+  --control-h-sm: 26px; --control-h-md: 30px; --control-h-lg: 36px;
+
+  /* 阴影 */
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow-md: 0 8px 24px -6px rgba(0, 0, 0, 0.55), 0 0 0 1px var(--border-default);
+  --shadow-lg: 0 24px 64px -12px rgba(0, 0, 0, 0.7), 0 0 0 1px var(--border-strong);
+  --highlight-top: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  --focus-ring: 0 0 0 2px var(--surface-1), 0 0 0 4px var(--accent-ring);
+
+  /* 动效 */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --dur-1: 100ms; --dur-2: 160ms; --dur-3: 240ms;
+
+  /* 布局尺寸 */
+  --topbar-h: 48px; --statusbar-h: 28px; --rail-w: 52px; --asset-panel-w: 288px; --inspector-w: 344px;
+  --stage-toolbar-h: 36px;
+
+  /* 层级 */
+  --z-canvas-overlay: 5; --z-panel: 10; --z-popover: 1000; --z-modal: 1100; --z-toast: 1200; --z-tooltip: 1300;
+}
+
+/* 窄窗口（< 1200px）收窄素材面板，素材面板打开时画布舞台仍 ≥ 420px：1120 − 52 − 264 − 344 − 24 = 436 */
+@media (max-width: 1199px) {
+  :root {
+    --asset-panel-w: 264px;
+  }
+}

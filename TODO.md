@@ -67,6 +67,10 @@
 - [x] 全帧画质精修与色彩调节（支持所有视频帧统一调节亮度、对比度、饱和度、5×5 矩阵锐化、高斯模糊、色相偏移与电影感暗角，内置 5 款一键精修预设并支持画布 SVG 卷积锐化实时预览，详见 docs/features/frame-image-adjustments/）
 - [x] 跨平台安装包和自动更新（新增 GitHub Actions Windows .exe/.msi 与 macOS .dmg 自动构建及 Release 发布流水线、Windows 子进程 CREATE_NO_WINDOW 防黑框与字体路径兼容加固、内置 GitHub Releases 远程更新检查与一键下载引导，详见 docs/features/cross-platform-release-updater/）
 
+### P4：专业化体验
+
+- [ ] 现代化桌面客户端 UI 重构（设计令牌 + 自研控件库：按钮/下拉/开关/勾选/分段/滑块/数字/颜色输入；Lucide 线性图标替换 emoji；左侧图标导轨 + 非模态素材面板、顶栏主导出分体按钮、底部状态栏；窗口可缩放；App.vue 拆分为状态模块与组件，详见 docs/features/modern-desktop-ui/）
+
 ## 暂不纳入当前范围
 
 - 云端上传和服务端转码
