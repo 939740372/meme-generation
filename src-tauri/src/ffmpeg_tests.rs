@@ -1881,3 +1881,66 @@ fn image_and_animated_sources_probe_extract_preview_and_export() {
         assert!(out_gif.exists(), "{label} exported gif");
     }
 }
+
+/// Real FFmpeg verification that custom qualityLevel genuinely trades off file size
+/// for GIF (palette max_colors + dither) and WebP (-q:v).
+#[test]
+fn quality_level_controls_gif_and_webp_file_size() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let clip = Clip::new("quality-level-size");
+    let ffmpeg = crate::resolve_binary("ffmpeg");
+    let colorful = clip.path("colorful.mp4");
+    let status = crate::new_hidden_command(&ffmpeg)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=240x180:rate=10:duration=1.2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(&colorful)
+        .status()
+        .expect("generate colorful fixture");
+    assert!(status.success());
+
+    let make_plan = |name: &str, fmt: &str, level: u32| RenderPlan {
+        input_path: colorful.to_string_lossy().to_string(),
+        output_path: clip.path(name).to_string_lossy().to_string(),
+        format: Some(fmt.to_string()),
+        start_secs: 0.0,
+        end_secs: 1.2,
+        output_width: 240,
+        fps: 10,
+        quality: Some("medium".to_string()),
+        quality_level: Some(level),
+        hw_accel: Some("disabled".to_string()),
+        ..Default::default()
+    };
+
+    let gif_low = export(&clip, make_plan("q-low.gif", "gif", 20));
+    let gif_high = export(&clip, make_plan("q-high.gif", "gif", 95));
+    let gif_low_bytes = fs::metadata(&gif_low).unwrap().len();
+    let gif_high_bytes = fs::metadata(&gif_high).unwrap().len();
+    assert!(
+        gif_low_bytes < gif_high_bytes,
+        "expected low-quality GIF ({gif_low_bytes} B) < high-quality GIF ({gif_high_bytes} B)"
+    );
+
+    let webp_low = export(&clip, make_plan("q-low.webp", "webp", 20));
+    let webp_high = export(&clip, make_plan("q-high.webp", "webp", 95));
+    let webp_low_bytes = fs::metadata(&webp_low).unwrap().len();
+    let webp_high_bytes = fs::metadata(&webp_high).unwrap().len();
+    assert!(
+        webp_low_bytes < webp_high_bytes,
+        "expected low-quality WebP ({webp_low_bytes} B) < high-quality WebP ({webp_high_bytes} B)"
+    );
+}

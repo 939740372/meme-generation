@@ -18,6 +18,13 @@ export type DrawerTab = "history" | "templates" | "stickers" | "queue" | "sfx";
 
 export type PresetQuality = "low" | "medium" | "high";
 
+/** 各画质档位对应的精细画质百分比（10 ~ 100）。 */
+export const QUALITY_TIER_LEVEL: Record<PresetQuality, number> = {
+  low: 45,
+  medium: 75,
+  high: 92,
+};
+
 export type ExportPresetId = "wechat-small" | "wechat-large" | "hd-social" | "lite";
 
 export interface ExportPreset {

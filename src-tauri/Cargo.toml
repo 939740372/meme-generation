@@ -1,6 +1,6 @@
 [package]
 name = "meme-studio"
-version = "0.2.2"
+version = "0.2.3"
 description = "A cross-platform meme creation desktop client."
 authors = ["Meme Studio contributors"]
 edition = "2021"

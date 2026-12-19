@@ -5,23 +5,28 @@
 // 逐帧模式锁定尺寸与帧率预设、输出宽度与帧率（决定帧号与逐帧画面，frame-editor design §2.1）：控件禁用，
 // 分组标题右侧显示锁图标；导出格式不影响帧号，照常可切换。
 import { computed } from "vue";
-import { Cpu, FileOutput, FolderOpen, HardDrive, Lock, WandSparkles, Zap } from "@lucide/vue";
+import { Cpu, FileOutput, FolderOpen, Gauge, HardDrive, Lock, WandSparkles, Zap } from "@lucide/vue";
 import {
   UiButton,
   UiField,
   UiNumberField,
   UiSection,
   UiSegmented,
+  UiSlider,
   UiSwitch,
   UiTextField,
   vTooltip,
   type UiSegmentedOption,
 } from "@/components/ui";
+import type { PresetQuality } from "@/lib/catalog";
 import type { ExportFormat } from "@/lib/desktop";
 import {
   applyPreset,
   chooseOutput,
   currentPresetInfo,
+  currentQuality,
+  customQualityLevel,
+  effectiveQualityLevel,
   exportFormat,
   fps,
   FRAME_LOCK_HINT,
@@ -34,6 +39,8 @@ import {
   PRESETS,
   selectedPresetId,
   setExportFormat,
+  setQualityLevel,
+  setQualityTier,
 } from "@/state";
 
 // 原 L4083：格式说明（三元链顺序不变）
@@ -54,6 +61,61 @@ const formatOptions: UiSegmentedOption<ExportFormat>[] = [
   { value: "avif", label: "AVIF", hint: "超压缩" },
   { value: "mp4", label: "MP4", hint: "带原声" },
 ];
+
+const qualityOptions: UiSegmentedOption<PresetQuality>[] = [
+  { value: "low", label: "高压缩", hint: "小体积" },
+  { value: "medium", label: "标准", hint: "均衡" },
+  { value: "high", label: "高清", hint: "高画质" },
+];
+
+const qualityMetaLabel = computed(() => {
+  const level = effectiveQualityLevel.value;
+  if (customQualityLevel.value !== null) {
+    return `自定义 · ${level}%`;
+  }
+  const tierName =
+    currentQuality.value === "low" ? "高压缩" : currentQuality.value === "high" ? "高清" : "标准";
+  return `${tierName} · ${level}%`;
+});
+
+const qualityDetailNote = computed(() => {
+  const custom = customQualityLevel.value;
+  const fmt = exportFormat.value;
+  if (fmt === "gif") {
+    if (custom !== null) {
+      const colors = Math.min(256, Math.max(32, Math.round(32 + ((custom - 10) * 224) / 90)));
+      const dither = custom <= 35 ? "强压缩抖动" : custom <= 65 ? "轻量抖动" : "细腻抖动";
+      return `GIF 约 ${colors} 色调色板 · ${dither}（数值越低体积越小）`;
+    }
+    if (currentQuality.value === "low") return "GIF 128 色调色板 · 轻量抖动，显著缩小体积";
+    if (currentQuality.value === "high") return "GIF 256 全色调色板 · 细腻抖动，保留色彩过渡";
+    return "GIF 256 色调色板 · 均衡抖动，画质与体积平衡";
+  }
+  if (fmt === "webp") {
+    const q = custom ?? (currentQuality.value === "low" ? 55 : currentQuality.value === "high" ? 90 : 75);
+    return `WebP 编码质量 ${q}/100（数值越低体积越小）`;
+  }
+  if (fmt === "avif") {
+    const crf =
+      custom !== null
+        ? Math.round(48 - ((custom - 10) * 30) / 90)
+        : currentQuality.value === "low"
+          ? 38
+          : currentQuality.value === "high"
+            ? 26
+            : 32;
+    return `AVIF 压缩强度 CRF ${crf}（数值越低画质越高）`;
+  }
+  const crf =
+    custom !== null
+      ? Math.round(34 - ((custom - 10) * 18) / 90)
+      : currentQuality.value === "low"
+        ? 28
+        : currentQuality.value === "high"
+          ? 18
+          : 23;
+  return `MP4 编码质量 ${effectiveQualityLevel.value}%（等效 CRF ${crf}）`;
+});
 
 // 原 L4184/4185/4189/4192 共用的条件：策略为 auto 且检测到可用硬件编码器
 const gpuActive = computed(() => hwAccelPolicy.value === "auto" && Boolean(hwAccelInfo.value?.supported));
@@ -171,6 +233,36 @@ const engineDescription = computed(() =>
           </template>
         </UiField>
       </div>
+    </UiSection>
+
+    <!-- 压缩画质（不影响帧号，逐帧模式中照常可调） -->
+    <UiSection title="压缩画质" :icon="Gauge">
+      <template #actions>
+        <span class="section-meta">{{ qualityMetaLabel }}</span>
+      </template>
+
+      <UiSegmented
+        :model-value="currentQuality"
+        :options="qualityOptions"
+        block
+        aria-label="压缩画质档位"
+        @update:model-value="setQualityTier"
+        @click="customQualityLevel !== null && setQualityTier(currentQuality)"
+      />
+
+      <UiSlider
+        :model-value="effectiveQualityLevel"
+        label="画质精细度"
+        :min="10"
+        :max="100"
+        :step="1"
+        unit="%"
+        :default-value="75"
+        aria-label="压缩画质精细度"
+        @update:model-value="setQualityLevel"
+      />
+
+      <p class="pane-note">{{ qualityDetailNote }}</p>
     </UiSection>
 
     <!-- 保存路径与编码引擎（原 L4168–4205） -->

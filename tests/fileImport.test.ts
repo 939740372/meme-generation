@@ -1,5 +1,5 @@
 // 通用文件导入（视频停留在剪辑模式；图片 / GIF / WebP 直接进入逐帧模式）单元测试：`pnpm test:unit`。
-import { beforeEach, describe, test } from "node:test";
+import { afterEach, beforeEach, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { calls, callsOf, fakeFrameSet, handlers, installTauriMock, settle } from "./support/tauriMock.ts";
 
@@ -13,6 +13,7 @@ const playback = await import("../src/state/playback.ts");
 const timeline = await import("../src/state/timeline.ts");
 const exportSettings = await import("../src/state/exportSettings.ts");
 const session = await import("../src/state/session.ts");
+const ui = await import("../src/state/ui.ts");
 
 function setupBaseHandlers(selectedPath: string, probed: desktop.MediaInfo): void {
   handlers.clear();
@@ -45,6 +46,11 @@ beforeEach(() => {
   timeline.endSecs.value = 3;
   session.status.value = "idle";
   session.errorMessage.value = "";
+  ui.toastText.value = "";
+});
+
+afterEach(() => {
+  ui.clearToastTimer();
 });
 
 describe("file import routing and defaults", () => {
@@ -142,5 +148,97 @@ describe("file import routing and defaults", () => {
     assert.equal(timeline.endSecs.value, 4.5);
     assert.equal(exportSettings.fps.value, 10);
     assert.equal(exportSettings.outputWidth.value, 240);
+  });
+});
+
+describe("drag-and-drop file import", () => {
+  test("isSupportedMediaPath validates video, image and animated extensions across OS path styles", () => {
+    for (const p of [
+      "/Users/demo/video.MP4",
+      "C:\\Users\\demo\\clip.mov",
+      "/tmp/sticker.png",
+      "/tmp/photo.JPEG",
+      "/tmp/meme.gif",
+      "/tmp/anim.webp",
+      "/tmp/anim.apng",
+      "/tmp/anim.avif",
+    ]) {
+      assert.equal(desktop.isSupportedMediaPath(p), true, `expected ${p} to be supported`);
+    }
+    for (const p of ["", "/tmp/readme.txt", "C:\\docs\\report.pdf", "/tmp/folder", "/tmp/.hidden"]) {
+      assert.equal(desktop.isSupportedMediaPath(p), false, `expected ${p} to be unsupported`);
+    }
+  });
+
+  test("dropping a video loads it in clip mode", async () => {
+    setupBaseHandlers("/videos/drop.mp4", {
+      path: "/videos/drop.mp4",
+      fileName: "drop.mp4",
+      format: "mov,mp4,m4a,3gp,3g2,mj2",
+      durationSecs: 6,
+      width: 640,
+      height: 360,
+      fps: 24,
+      hasAudio: true,
+      mediaKind: "video",
+    });
+
+    await workspace.handleDroppedPaths(["/videos/drop.mp4"]);
+    await settle();
+
+    assert.equal(media.inputPath.value, "/videos/drop.mp4");
+    assert.equal(frames.frameMode.value, "clip");
+    assert.equal(callsOf("extract_frames").length, 0);
+  });
+
+  test("dropping mixed files picks the first supported image/gif and enters frame mode", async () => {
+    setupBaseHandlers("/images/cat.webp", {
+      path: "/images/cat.webp",
+      fileName: "cat.webp",
+      format: "webp_anim",
+      durationSecs: 2,
+      width: 200,
+      height: 200,
+      fps: 10,
+      hasAudio: false,
+      mediaKind: "animated-image",
+      frameCount: 20,
+    });
+
+    await workspace.handleDroppedPaths(["/tmp/notes.txt", "/images/cat.webp", "/videos/other.mp4"]);
+    await settle();
+
+    assert.equal(media.inputPath.value, "/images/cat.webp");
+    assert.equal(frames.frameMode.value, "frames");
+    assert.equal(frames.frameCount.value, 20);
+  });
+
+  test("dropping unsupported files shows error toast without disturbing current media", async () => {
+    setupBaseHandlers("/videos/keep.mp4", {
+      path: "/videos/keep.mp4",
+      fileName: "keep.mp4",
+      format: "mov,mp4,m4a,3gp,3g2,mj2",
+      durationSecs: 5,
+      width: 640,
+      height: 360,
+      fps: 30,
+      hasAudio: true,
+      mediaKind: "video",
+    });
+    await workspace.handleDroppedPaths(["/videos/keep.mp4"]);
+    await settle();
+    calls.length = 0;
+
+    await workspace.handleDroppedPaths(["/tmp/readme.txt"]);
+    assert.equal(media.inputPath.value, "/videos/keep.mp4");
+    assert.equal(callsOf("media_probe").length, 0);
+    assert.match(ui.toastText.value, /不支持该文件格式/);
+  });
+
+  test("dropping while busy ignores the drop and notifies the user", async () => {
+    session.status.value = "rendering";
+    await workspace.handleDroppedPaths(["/images/cat.png"]);
+    assert.equal(callsOf("media_probe").length, 0);
+    assert.match(ui.toastText.value, /正在处理任务/);
   });
 });

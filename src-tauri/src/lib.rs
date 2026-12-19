@@ -206,6 +206,9 @@ struct RenderPlan {
     output_width: u32,
     fps: u32,
     quality: Option<String>,
+    /// Optional fine-grained compression quality (10..=100); overrides `quality` tier when present.
+    #[serde(default)]
+    quality_level: Option<u32>,
     text_overlay: Option<TextOverlay>,
     #[serde(default)]
     text_layers: Option<Vec<TextOverlay>>,
@@ -942,6 +945,12 @@ fn validate_frame_source(plan: &RenderPlan, media: &MediaInfo) -> CommandResult<
 fn validate_plan(plan: &RenderPlan, media: &MediaInfo, check_output: bool) -> CommandResult<()> {
     validate_frame_source(plan, media)?;
 
+    if let Some(level) = plan.quality_level {
+        if !(10..=100).contains(&level) {
+            return Err(app_error("INVALID_QUALITY", "压缩画质必须在 10 到 100 之间。"));
+        }
+    }
+
     let active_layers = plan.active_text_layers();
     if active_layers.len() > MAX_TEXT_LAYERS {
         return Err(app_error(
@@ -1599,6 +1608,12 @@ fn pad_overlay(main: &str, pad: &str, cx: f64, cy: f64, enable: Option<&str>, ou
     filter
 }
 
+fn lerp_quality_u32(level: u32, at_10: f64, at_100: f64) -> u32 {
+    let clamped = level.clamp(10, 100);
+    let t = f64::from(clamped - 10) / 90.0;
+    (at_10 + (at_100 - at_10) * t).round().max(0.0) as u32
+}
+
 fn gif_dither(quality: Option<&str>) -> &'static str {
     match quality {
         Some("low") => "bayer:bayer_scale=3",
@@ -1612,9 +1627,34 @@ fn gif_dither(quality: Option<&str>) -> &'static str {
 /// `palettegen=stats_mode=diff` never counts the colours of the last frame it
 /// receives, so the palette branch gets one extra black frame (B4).
 fn gif_palette_tail(plan: &RenderPlan) -> String {
+    let (palettegen, dither) = match plan.quality_level {
+        Some(level) => {
+            let max_colors = lerp_quality_u32(level, 32.0, 256.0).clamp(32, 256);
+            let dither = if level <= 35 {
+                "bayer:bayer_scale=2"
+            } else if level <= 65 {
+                "bayer:bayer_scale=3"
+            } else {
+                "sierra2_4a"
+            };
+            let gen = if max_colors < 256 {
+                format!("palettegen=max_colors={max_colors}:stats_mode=diff")
+            } else {
+                "palettegen=stats_mode=diff".to_string()
+            };
+            (gen, dither)
+        }
+        None => {
+            let gen = if plan.quality.as_deref() == Some("low") {
+                "palettegen=max_colors=128:stats_mode=diff".to_string()
+            } else {
+                "palettegen=stats_mode=diff".to_string()
+            };
+            (gen, gif_dither(plan.quality.as_deref()))
+        }
+    };
     format!(
-        "split[gif][palette];[palette]tpad=stop=1:stop_mode=add:color=black,palettegen=stats_mode=diff[p];[gif][p]paletteuse=dither={}[vout]",
-        gif_dither(plan.quality.as_deref())
+        "split[gif][palette];[palette]tpad=stop=1:stop_mode=add:color=black,{palettegen}[p];[gif][p]paletteuse=dither={dither}[vout]"
     )
 }
 
@@ -2005,10 +2045,13 @@ fn build_ffmpeg_args_with_hw(plan: &RenderPlan, hw_info: &HardwareAccelerationIn
     }
 
     if plan.is_webp() {
-        let q_val = match plan.quality.as_deref() {
-            Some("low") => "55",
-            Some("high") => "90",
-            _ => "75",
+        let q_val = match plan.quality_level {
+            Some(level) => level.clamp(10, 100).to_string(),
+            None => match plan.quality.as_deref() {
+                Some("low") => "55".to_string(),
+                Some("high") => "90".to_string(),
+                _ => "75".to_string(),
+            },
         };
         args.extend([
             "-filter_complex".to_string(),
@@ -2018,17 +2061,20 @@ fn build_ffmpeg_args_with_hw(plan: &RenderPlan, hw_info: &HardwareAccelerationIn
             "-c:v".to_string(),
             "libwebp".to_string(),
             "-q:v".to_string(),
-            q_val.to_string(),
+            q_val,
             "-loop".to_string(),
             "0".to_string(),
             "-an".to_string(),
             plan.output_path.clone(),
         ]);
     } else if plan.is_avif() {
-        let crf_val = match plan.quality.as_deref() {
-            Some("low") => "38",
-            Some("high") => "26",
-            _ => "32",
+        let crf_val = match plan.quality_level {
+            Some(level) => lerp_quality_u32(level, 48.0, 18.0).to_string(),
+            None => match plan.quality.as_deref() {
+                Some("low") => "38".to_string(),
+                Some("high") => "26".to_string(),
+                _ => "32".to_string(),
+            },
         };
         args.extend([
             "-filter_complex".to_string(),
@@ -2040,7 +2086,7 @@ fn build_ffmpeg_args_with_hw(plan: &RenderPlan, hw_info: &HardwareAccelerationIn
             "-preset".to_string(),
             "8".to_string(),
             "-crf".to_string(),
-            crf_val.to_string(),
+            crf_val,
             "-pix_fmt".to_string(),
             "yuv420p".to_string(),
             "-an".to_string(),
@@ -2048,37 +2094,49 @@ fn build_ffmpeg_args_with_hw(plan: &RenderPlan, hw_info: &HardwareAccelerationIn
         ]);
     } else if plan.is_mp4() {
         let (vcodec, quality_args) = if hw_enabled && hw_info.encoder == "h264_videotoolbox" {
-            let q_val = match plan.quality.as_deref() {
-                Some("low") => "50",
-                Some("high") => "75",
-                _ => "65",
+            let q_val = match plan.quality_level {
+                Some(level) => lerp_quality_u32(level, 35.0, 85.0).to_string(),
+                None => match plan.quality.as_deref() {
+                    Some("low") => "50".to_string(),
+                    Some("high") => "75".to_string(),
+                    _ => "65".to_string(),
+                },
             };
-            ("h264_videotoolbox", vec!["-q:v".to_string(), q_val.to_string()])
+            ("h264_videotoolbox", vec!["-q:v".to_string(), q_val])
         } else if hw_enabled && hw_info.encoder == "h264_nvenc" {
-            let q_val = match plan.quality.as_deref() {
-                Some("low") => "28",
-                Some("high") => "19",
-                _ => "23",
+            let q_val = match plan.quality_level {
+                Some(level) => lerp_quality_u32(level, 34.0, 16.0).to_string(),
+                None => match plan.quality.as_deref() {
+                    Some("low") => "28".to_string(),
+                    Some("high") => "19".to_string(),
+                    _ => "23".to_string(),
+                },
             };
-            ("h264_nvenc", vec!["-cq".to_string(), q_val.to_string()])
+            ("h264_nvenc", vec!["-cq".to_string(), q_val])
         } else if hw_enabled && hw_info.encoder == "h264_qsv" {
-            let q_val = match plan.quality.as_deref() {
-                Some("low") => "28",
-                Some("high") => "19",
-                _ => "23",
+            let q_val = match plan.quality_level {
+                Some(level) => lerp_quality_u32(level, 34.0, 16.0).to_string(),
+                None => match plan.quality.as_deref() {
+                    Some("low") => "28".to_string(),
+                    Some("high") => "19".to_string(),
+                    _ => "23".to_string(),
+                },
             };
-            ("h264_qsv", vec!["-global_quality".to_string(), q_val.to_string()])
+            ("h264_qsv", vec!["-global_quality".to_string(), q_val])
         } else {
-            let crf_val = match plan.quality.as_deref() {
-                Some("low") => "28",
-                Some("high") => "18",
-                _ => "23",
+            let crf_val = match plan.quality_level {
+                Some(level) => lerp_quality_u32(level, 34.0, 16.0).to_string(),
+                None => match plan.quality.as_deref() {
+                    Some("low") => "28".to_string(),
+                    Some("high") => "18".to_string(),
+                    _ => "23".to_string(),
+                },
             };
             ("libx264", vec![
                 "-preset".to_string(),
                 "medium".to_string(),
                 "-crf".to_string(),
-                crf_val.to_string(),
+                crf_val,
             ])
         };
 
@@ -5005,5 +5063,64 @@ mod tests {
         );
         assert!(validate_frame_source(&wide, &media).is_err());
         let _ = fs::remove_file(&input);
+    }
+
+    #[test]
+    fn maps_custom_quality_level_across_formats_and_validates_bounds() {
+        let media = MediaInfo {
+            path: "in.mp4".to_string(),
+            file_name: "in.mp4".to_string(),
+            format: "mov,mp4,m4a,3gp,3g2,mj2".to_string(),
+            duration_secs: 5.0,
+            width: 640,
+            height: 360,
+            fps: 30.0,
+            has_audio: false,
+            ..Default::default()
+        };
+        let invalid_low = RenderPlan { quality_level: Some(9), ..small_plan("out.gif") };
+        assert_eq!(
+            validate_preview_plan(&invalid_low, &media).err().map(|e| e.code).as_deref(),
+            Some("INVALID_QUALITY")
+        );
+        let invalid_high = RenderPlan { quality_level: Some(101), ..small_plan("out.gif") };
+        assert_eq!(
+            validate_preview_plan(&invalid_high, &media).err().map(|e| e.code).as_deref(),
+            Some("INVALID_QUALITY")
+        );
+
+        let gif_low_tier = RenderPlan { quality: Some("low".to_string()), ..small_plan("out.gif") };
+        let gif_low_graph = build_filter_graph_with_font(&gif_low_tier, None);
+        assert!(gif_low_graph.contains("palettegen=max_colors=128:stats_mode=diff"));
+        assert!(gif_low_graph.contains("paletteuse=dither=bayer:bayer_scale=3"));
+
+        let gif_custom = RenderPlan { quality_level: Some(25), ..small_plan("out.gif") };
+        let gif_custom_graph = build_filter_graph_with_font(&gif_custom, None);
+        assert!(gif_custom_graph.contains("palettegen=max_colors=69:stats_mode=diff"));
+        assert!(gif_custom_graph.contains("paletteuse=dither=bayer:bayer_scale=2"));
+
+        let hw_off = HardwareAccelerationInfo {
+            supported: false,
+            engine: String::new(),
+            encoder: String::new(),
+            description: String::new(),
+        };
+        let webp_args = build_ffmpeg_args_with_hw(
+            &RenderPlan { format: Some("webp".to_string()), quality_level: Some(30), ..small_plan("out.webp") },
+            &hw_off,
+        );
+        assert!(webp_args.windows(2).any(|w| w == ["-q:v", "30"]));
+
+        let avif_args = build_ffmpeg_args_with_hw(
+            &RenderPlan { format: Some("avif".to_string()), quality_level: Some(10), ..small_plan("out.avif") },
+            &hw_off,
+        );
+        assert!(avif_args.windows(2).any(|w| w == ["-crf", "48"]));
+
+        let mp4_args = build_ffmpeg_args_with_hw(
+            &RenderPlan { format: Some("mp4".to_string()), quality_level: Some(100), ..small_plan("out.mp4") },
+            &hw_off,
+        );
+        assert!(mp4_args.windows(2).any(|w| w == ["-crf", "16"]));
     }
 }

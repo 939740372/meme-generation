@@ -65,6 +65,7 @@ export interface StudioDraft {
   outputWidth: number;
   fps: number;
   quality: "low" | "medium" | "high";
+  qualityLevel?: number | null;
   format: "gif" | "webp" | "avif" | "mp4";
   videoFilter?: string;
   imageAdjustments?: {

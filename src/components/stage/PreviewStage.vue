@@ -310,7 +310,7 @@ onBeforeUnmount(() => {
     <UiEmptyState v-else class="preview-empty" :icon="Film" title="导入视频或图片开始创作">
       <!-- 分段不换行：窄舞台时只在逗号 / 间隔号后折行，避免孤字 -->
       <template #description>
-        <span class="nowrap">支持常见视频、图片与动图格式，</span>
+        <span class="nowrap">支持点击或直接拖入视频、图片与动图，</span>
         <span class="nowrap">图片与 GIF / WebP 导入后将直接进入逐帧模式</span>
       </template>
       <!-- 原 R3 非桌面提示 -->
