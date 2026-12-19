@@ -91,6 +91,7 @@ export function confirmSaveTemplate(): void {
     yRatio = Number((textY.value / media.value.height).toFixed(3));
   }
 
+  const matchedPreset = PRESETS.find((item) => item.id === selectedPresetId.value);
   saveCustomTemplate({
     name,
     description: `自定义样式 · 字号 ${textSize.value} · ${textColor.value}`,
@@ -111,7 +112,7 @@ export function confirmSaveTemplate(): void {
       shadowOffset: Number(textShadowOffset.value || 0),
       shadowColor: textShadowColor.value || "#000000",
     },
-    suggestedPresetId: selectedPresetId.value !== "custom" ? selectedPresetId.value : undefined,
+    suggestedPresetId: matchedPreset?.id,
     suggestedFormat: exportFormat.value,
   });
 
