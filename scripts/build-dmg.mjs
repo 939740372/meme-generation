@@ -30,7 +30,8 @@ console.log("✓ App Bundle 构建就绪:", appBundle);
 console.log("Step 2: 正在生成 DMG 磁盘镜像...");
 const dmgOutDir = path.resolve("src-tauri/target/release/bundle/dmg");
 fs.mkdirSync(dmgOutDir, { recursive: true });
-const targetDmg = path.join(dmgOutDir, "表情工坊_0.1.0_aarch64.dmg");
+const { version } = JSON.parse(fs.readFileSync(path.resolve("src-tauri/tauri.conf.json"), "utf8"));
+const targetDmg = path.join(dmgOutDir, `表情工坊_${version}_aarch64.dmg`);
 
 const stagingDir = path.join("/tmp", `dmg_staging_${Date.now()}`);
 fs.mkdirSync(stagingDir, { recursive: true });
