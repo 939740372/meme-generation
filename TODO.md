@@ -74,6 +74,7 @@
 - [x] 通用文件导入（支持静态图片 PNG/JPG/WebP/BMP 与动图 GIF/WebP/APNG/AVIF，图片与动图导入直入逐帧模式、视频保持剪辑模式）与统一品牌图标（桌面安装包图标与顶栏左上角同源原创图标，详见 docs/features/file-import-and-brand-icon/）
 - [x] 窗口拖入文件直接加载（基于 Tauri 2 原生 `onDragDropEvent`，全窗口拖拽反馈浮层，支持视频/图片/GIF/WebP 拖入自动路由编辑模式与忙碌态/非法格式保护，详见 docs/features/drag-drop-file-import/）
 - [x] 导出压缩画质控制（导出面板新增三档快捷切换与 10%~100% 精细画质滑块，逐帧模式免锁定，覆盖 GIF 调色板色数/抖动、WebP 质量、AVIF/MP4 CRF 与硬件编码质量，详见 docs/features/export-compression-quality/）
+- [x] 胶片条直接操作（逐帧模式支持单帧与 Shift 连选 / Cmd·Ctrl 跳选 / 全选，直接删除、复制、粘贴到指定帧前/后、原地复制、鼠标拖拽缩略图排序、右键菜单、30 步撤销与恢复原序，FFmpeg 最小分段重组像素级精确导出，详见 docs/features/filmstrip-frame-operations/）
 
 ## 暂不纳入当前范围
 
