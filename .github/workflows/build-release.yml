@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "可选：填写发布版本号（例如 v0.1.0）将自动创建 GitHub Release；留空则仅打包并上传到 Artifacts"
+        description: "可选：填写发布版本号（例如 v0.2.0）将自动创建 GitHub Release；留空则仅打包并上传到 Artifacts"
         required: false
         default: ""
         type: string

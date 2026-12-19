@@ -1,6 +1,6 @@
 # 细化 TODO：现代化桌面客户端 UI 重构 (modern-desktop-ui)
 
-- 状态：ready-to-merge
+- 状态：merged
 - Feature slug：modern-desktop-ui
 - 分支：feature/modern-desktop-ui
 - 负责人：Claude (AI pair programmer)
@@ -50,4 +50,4 @@
 - [x] 同步根目录 TODO.md（P4 条目保留未勾选，合并到 main 后勾选）
 - [x] 检查敏感文件、用户媒体和生成物未进入提交
 - [x] 确认工作区和 diff 范围清晰
-- [ ] 提交；推送与 PR 合并需经用户确认（本仓库通过 PR 合并 main）
+- [x] 提交、推送并经 PR #4 合并到 main（2026-12-19）
