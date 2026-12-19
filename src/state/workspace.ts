@@ -2,6 +2,8 @@
 import { computed, nextTick, ref } from "vue";
 import { PRESETS } from "@/lib/catalog";
 import {
+  isSupportedMediaPath,
+  listenForFileDrop,
   pickMedia,
   probeMedia,
   type MediaInfo,
@@ -124,35 +126,32 @@ export function applyMediaDefaults(nextMedia: MediaInfo): void {
   });
 }
 
-export async function chooseFile(): Promise<void> {
-  if (isBusy.value) {
-    return;
-  }
+export const isFileDragActive = ref(false);
+export const isFileDragSupported = ref(true);
+
+/** 通过文件路径加载媒体（供“导入文件”弹窗与窗口拖放共用）。 */
+export async function openMediaPath(selected: string): Promise<void> {
+  const cleanPath = selected.trim();
+  if (!cleanPath) return;
+
   errorMessage.value = "";
   status.value = "probing";
-  statusMessage.value = "正在选择文件…";
+  statusMessage.value = "正在读取文件信息…";
 
   try {
-    const selected = await pickMedia();
-    if (!selected) {
-      status.value = media.value ? "ready" : "idle";
-      statusMessage.value = media.value ? "保留当前文件。" : "选择一个文件开始制作。";
-      return;
-    }
+    const nextMedia = await probeMedia(cleanPath);
 
     // 更换文件：清空逐帧修改并释放帧目录，逐帧文字变为普通图层；重新选择同一文件只释放帧集
     // （文件可能已被修改），保留逐帧修改与显示范围。
-    const sameInput = selected === inputPath.value;
+    const sameInput = cleanPath === inputPath.value;
     resetFrameEditor({ clearEdits: !sameInput });
     if (!sameInput) clearLayerFrameSpans();
 
-    inputPath.value = selected;
-    statusMessage.value = "正在读取文件信息…";
-    const nextMedia = await probeMedia(selected);
+    inputPath.value = cleanPath;
     media.value = nextMedia;
     applyMediaDefaults(nextMedia);
-    setupVideoPreview(selected, nextMedia.mediaKind);
-    outputPath.value = defaultOutputPath(selected, exportFormat.value);
+    setupVideoPreview(cleanPath, nextMedia.mediaKind);
+    outputPath.value = defaultOutputPath(cleanPath, exportFormat.value);
     status.value = "ready";
 
     if (isDirectFrameMediaKind(nextMedia.mediaKind)) {
@@ -169,13 +168,71 @@ export async function chooseFile(): Promise<void> {
       statusMessage.value = "视频已就绪，可以调整参数并导出。";
     }
   } catch (error) {
-    status.value = "failed";
+    status.value = media.value ? "ready" : "failed";
+    errorMessage.value = readableError(error);
+    statusMessage.value = "无法读取这个文件。";
+  }
+}
+
+export async function chooseFile(): Promise<void> {
+  if (isBusy.value) {
+    return;
+  }
+  errorMessage.value = "";
+  status.value = "probing";
+  statusMessage.value = "正在选择文件…";
+
+  try {
+    const selected = await pickMedia();
+    if (!selected) {
+      status.value = media.value ? "ready" : "idle";
+      statusMessage.value = media.value ? "保留当前文件。" : "选择一个文件开始制作。";
+      return;
+    }
+    await openMediaPath(selected);
+  } catch (error) {
+    status.value = media.value ? "ready" : "failed";
     errorMessage.value = readableError(error);
     statusMessage.value = "无法读取这个文件。";
   }
 }
 
 export const chooseVideo = chooseFile;
+
+/** 处理拖入窗口的文件路径列表：选取首个受支持文件加载，忙碌态或格式不支持时友好提示且保留原状态。 */
+export async function handleDroppedPaths(paths: string[]): Promise<void> {
+  if (!paths || paths.length === 0) return;
+  if (isBusy.value) {
+    showToast("当前正在处理任务，请稍后再拖入文件", "info");
+    return;
+  }
+  const supported = paths.find((p) => isSupportedMediaPath(p));
+  if (!supported) {
+    showToast("不支持该文件格式，请拖入视频、图片或 GIF / WebP 动图", "error");
+    return;
+  }
+  await openMediaPath(supported);
+}
+
+/** 绑定 Tauri 窗口拖放监听，维护拖拽提示状态并触发导入。 */
+export async function connectFileDropEvents(): Promise<() => void> {
+  return listenForFileDrop((event) => {
+    if (event.type === "enter") {
+      isFileDragActive.value = true;
+      isFileDragSupported.value =
+        event.paths.length === 0 ? true : event.paths.some((p) => isSupportedMediaPath(p));
+    } else if (event.type === "over") {
+      isFileDragActive.value = true;
+    } else if (event.type === "leave") {
+      isFileDragActive.value = false;
+      isFileDragSupported.value = true;
+    } else if (event.type === "drop") {
+      isFileDragActive.value = false;
+      isFileDragSupported.value = true;
+      void handleDroppedPaths(event.paths);
+    }
+  });
+}
 
 /**
  * 当前工作区的导出计划。逐帧部分（frame-editor design §4.3、§5）：带显示范围的图层附带 frameRange（帧号）与

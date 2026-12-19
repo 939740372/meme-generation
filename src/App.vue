@@ -6,6 +6,7 @@
 // PreviewStage / TimelineBar 用 v-show 隐藏并保持挂载，<video> 元素与舞台 ResizeObserver 不随模式切换重建。
 // 逐帧模式的键盘路由（← → Home End 空格 Esc）在 state/keyboard.ts，随下方的 window keydown 监听生效。
 import { computed, onBeforeUnmount, onMounted } from "vue";
+import { CircleAlert, Upload } from "@lucide/vue";
 import {
   getBuiltinSfx,
   getBuiltinStickers,
@@ -18,6 +19,7 @@ import {
   clearDraftAutoSaveTimer,
   clearToastTimer,
   connectDesktopEvents,
+  connectFileDropEvents,
   desktopInfo,
   disposeSfxAudioPlayer,
   errorMessage,
@@ -30,6 +32,8 @@ import {
   installFocusOriginTracking,
   installPlaybackWatchers,
   installStickerWatchers,
+  isFileDragActive,
+  isFileDragSupported,
   loadHistoryFromStorage,
   loadQueueFromStorage,
   loadTemplates,
@@ -64,6 +68,7 @@ installDraftAutosave(); // watch([36 个源]) → watch(textLayers, deep) → wa
 
 // 空格快捷键需要知道按钮焦点来自键盘还是指针（见 state/keyboard.ts）
 let stopFocusOriginTracking: (() => void) | null = null;
+let stopFileDropListening: (() => void) | null = null;
 
 onMounted(async () => {
   stopFocusOriginTracking = installFocusOriginTracking();
@@ -77,6 +82,7 @@ onMounted(async () => {
     desktopInfo.value = await getDesktopInfo();
     hwAccelInfo.value = await getHardwareAccelerationInfo();
     await connectDesktopEvents();
+    stopFileDropListening = await connectFileDropEvents();
     await restoreDraftIfAvailable();
     // 启动后静默检查远程 GitHub Releases 更新
     handleCheckUpdate(true).catch(() => {});
@@ -89,6 +95,7 @@ onBeforeUnmount(() => {
   clearDraftAutoSaveTimer();
   disposeSfxAudioPlayer();
   stopListening.value?.();
+  stopFileDropListening?.();
   window.removeEventListener("keydown", handleKeydown);
   stopFocusOriginTracking?.();
   clearToastTimer();
@@ -117,6 +124,29 @@ onBeforeUnmount(() => {
 
     <InspectorPanel class="app-shell__inspector" />
     <AppStatusBar class="app-shell__status" />
+
+    <!-- 全窗口文件拖放浮层（pointer-events: none，不拦截原生拖放） -->
+    <div
+      v-if="isFileDragActive"
+      class="file-drop-overlay"
+      :class="{ 'is-unsupported': !isFileDragSupported }"
+      aria-live="polite"
+    >
+      <div class="file-drop-overlay__card">
+        <Upload v-if="isFileDragSupported" class="file-drop-overlay__icon" :size="32" :stroke-width="1.75" />
+        <CircleAlert v-else class="file-drop-overlay__icon" :size="32" :stroke-width="1.75" />
+        <strong class="file-drop-overlay__title">
+          {{ isFileDragSupported ? "松开即可导入文件" : "不支持的文件格式" }}
+        </strong>
+        <p class="file-drop-overlay__desc">
+          {{
+            isFileDragSupported
+              ? "视频进入剪辑模式 · 图片与 GIF / WebP 直接进入逐帧模式"
+              : "请拖入 MP4 / MOV / GIF / WebP / PNG / JPG 等媒体文件"
+          }}
+        </p>
+      </div>
+    </div>
 
     <!-- 浮层（各自 Teleport 到 body）；ConfirmDialog 是全局唯一的二次确认弹窗（state/ui.ts confirmAction） -->
     <AppToast />
@@ -188,5 +218,56 @@ onBeforeUnmount(() => {
 
 .app-shell__status {
   grid-area: status;
+}
+
+.file-drop-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-modal);
+  display: grid;
+  place-items: center;
+  padding: var(--space-6);
+  pointer-events: none;
+  background: var(--scrim);
+  backdrop-filter: blur(4px);
+}
+
+.file-drop-overlay__card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-2);
+  max-width: 420px;
+  padding: var(--space-6) var(--space-8);
+  text-align: center;
+  background: var(--surface-2);
+  border: 2px dashed var(--accent);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-lg);
+}
+
+.file-drop-overlay.is-unsupported .file-drop-overlay__card {
+  border-color: var(--danger);
+}
+
+.file-drop-overlay__icon {
+  color: var(--accent-text);
+}
+
+.file-drop-overlay.is-unsupported .file-drop-overlay__icon {
+  color: var(--danger);
+}
+
+.file-drop-overlay__title {
+  font-size: var(--fs-xl);
+  font-weight: var(--fw-semibold);
+  color: var(--text-1);
+}
+
+.file-drop-overlay__desc {
+  margin: 0;
+  font-size: var(--fs-sm);
+  line-height: var(--lh-normal);
+  color: var(--text-2);
 }
 </style>

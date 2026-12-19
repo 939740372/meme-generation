@@ -1,5 +1,6 @@
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   openUrl as openerOpenUrl,
@@ -279,6 +280,49 @@ export const IMAGE_AND_ANIMATED_EXTENSIONS = [
   "apng",
   "avif",
 ] as const;
+export const ALL_MEDIA_EXTENSIONS = [
+  ...VIDEO_EXTENSIONS,
+  ...IMAGE_AND_ANIMATED_EXTENSIONS,
+] as const;
+
+const SUPPORTED_MEDIA_EXT_SET = new Set<string>(ALL_MEDIA_EXTENSIONS);
+
+export function isSupportedMediaPath(filePath: string): boolean {
+  const clean = filePath.trim();
+  if (!clean) return false;
+  const lastSep = Math.max(clean.lastIndexOf("/"), clean.lastIndexOf("\\"));
+  const fileName = lastSep >= 0 ? clean.slice(lastSep + 1) : clean;
+  const dotIdx = fileName.lastIndexOf(".");
+  if (dotIdx <= 0 || dotIdx === fileName.length - 1) return false;
+  return SUPPORTED_MEDIA_EXT_SET.has(fileName.slice(dotIdx + 1).toLowerCase());
+}
+
+export type FileDropEvent =
+  | { type: "enter"; paths: string[] }
+  | { type: "over" }
+  | { type: "drop"; paths: string[] }
+  | { type: "leave" };
+
+/** 监听 Tauri 窗口原生文件拖放事件（非桌面环境返回空清理函数）。 */
+export async function listenForFileDrop(
+  handler: (event: FileDropEvent) => void,
+): Promise<UnlistenFn> {
+  if (!isDesktopRuntime()) {
+    return () => {};
+  }
+  return getCurrentWebview().onDragDropEvent((event) => {
+    const payload = event.payload;
+    if (payload.type === "enter") {
+      handler({ type: "enter", paths: payload.paths });
+    } else if (payload.type === "over") {
+      handler({ type: "over" });
+    } else if (payload.type === "drop") {
+      handler({ type: "drop", paths: payload.paths });
+    } else {
+      handler({ type: "leave" });
+    }
+  });
+}
 
 export async function pickMedia(): Promise<string | null> {
   requireDesktopRuntime();
