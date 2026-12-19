@@ -63,6 +63,8 @@ let draftAutoSaveTimer: ReturnType<typeof setTimeout> | null = null;
 function restoredDraftLayer(l: CanvasTextLayer): CanvasTextLayer {
   const layer: CanvasTextLayer = {
     ...l,
+    x: Math.max(0, Math.round(Number(l.x) || 0)),
+    y: Math.max(0, Math.round(Number(l.y) || 0)),
     rotation: l.rotation ?? 0,
     arcRadius: l.arcRadius ?? 0,
     isItalic: Boolean(l.isItalic),

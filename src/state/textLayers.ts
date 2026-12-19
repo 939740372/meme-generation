@@ -46,9 +46,12 @@ export function addTextLayer(): void {
   const scaledSize = Math.min(512, Math.max(12, Math.round(32 * scaleFactor)));
   const scaledStroke = Math.max(1, Math.round(2 * scaleFactor));
   const stepY = Math.round(56 * scaleFactor);
-  const defaultX = media.value ? Math.max(16, Math.round(media.value.width * 0.08)) : 24;
+  const defaultX = media.value
+    ? Math.max(0, Math.min(Math.max(0, media.value.width - 20), Math.max(16, Math.round(media.value.width * 0.08))))
+    : 24;
+  const maxY = media.value ? Math.max(0, media.value.height - scaledSize - 12) : 0;
   const defaultY = media.value
-    ? Math.min(media.value.height - scaledSize - 12, Math.round(24 * scaleFactor) + (newIndex - 1) * stepY)
+    ? Math.max(0, Math.min(maxY, Math.round(24 * scaleFactor) + (newIndex - 1) * stepY))
     : 24 + (newIndex - 1) * 60;
   const newLayer: CanvasTextLayer = {
     id,

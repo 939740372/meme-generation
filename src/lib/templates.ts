@@ -1,3 +1,4 @@
+import type { ExportPresetId } from "./catalog";
 import type { FrameSpan } from "./desktop";
 import type { FrameEditsBySource } from "./frameMath";
 
@@ -25,7 +26,7 @@ export interface MemeTemplate {
   description: string;
   badge: string;
   textStyle: TextStyleConfig;
-  suggestedPresetId?: string;
+  suggestedPresetId?: ExportPresetId;
   suggestedFormat?: "gif" | "webp" | "avif" | "mp4";
   createdAt?: number;
 }
@@ -131,7 +132,7 @@ export const BUILTIN_TEMPLATES: MemeTemplate[] = [
       boxOpacity: 0.65,
       positionRatio: { x: 0.5, y: 0.88 },
     },
-    suggestedPresetId: "large",
+    suggestedPresetId: "wechat-large",
   },
   {
     id: "builtin-top-banner",
@@ -150,7 +151,7 @@ export const BUILTIN_TEMPLATES: MemeTemplate[] = [
       boxOpacity: 0.6,
       positionRatio: { x: 0.5, y: 0.12 },
     },
-    suggestedPresetId: "large",
+    suggestedPresetId: "wechat-large",
   },
   {
     id: "builtin-impact-headline",
@@ -169,7 +170,7 @@ export const BUILTIN_TEMPLATES: MemeTemplate[] = [
       boxOpacity: 0.6,
       positionRatio: { x: 0.5, y: 0.78 },
     },
-    suggestedPresetId: "hd",
+    suggestedPresetId: "hd-social",
   },
 ];
 

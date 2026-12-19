@@ -149,8 +149,8 @@ export function buildRenderPlan(): RenderPlan {
       const overlay: TextOverlay = {
         id: l.id,
         text: l.text,
-        x: Number(l.x),
-        y: Number(l.y),
+        x: Math.max(0, Math.round(Number(l.x) || 0)),
+        y: Math.max(0, Math.round(Number(l.y) || 0)),
         size: Number(l.size),
         color: l.color,
         strokeWidth: Number(l.strokeWidth),

@@ -18,8 +18,10 @@ export type DrawerTab = "history" | "templates" | "stickers" | "queue" | "sfx";
 
 export type PresetQuality = "low" | "medium" | "high";
 
+export type ExportPresetId = "wechat-small" | "wechat-large" | "hd-social" | "lite";
+
 export interface ExportPreset {
-  id: string;
+  id: ExportPresetId;
   name: string;
   badge: string;
   width: number;
