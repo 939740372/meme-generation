@@ -1748,3 +1748,136 @@ fn captured_plans_without_frame_edits_build_identical_graphs() {
         assert_ne!(edited, graph(&plan_without_edits(&plan)));
     }
 }
+
+/// Real FFmpeg verification for still images (PNG/JPG/WebP) and animated images
+/// (GIF/WebP/APNG/AVIF): probe_media, extract_frames, render_frame_preview,
+/// extract_video_frame and GIF/WebP export.
+#[test]
+fn image_and_animated_sources_probe_extract_preview_and_export() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let clip = Clip::new("image-animated-sources");
+    let root = clip.root();
+    let ffmpeg = crate::resolve_binary("ffmpeg");
+    let make = |args: &[&str], out: &std::path::Path| {
+        let mut cmd = crate::new_hidden_command(&ffmpeg);
+        cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+        cmd.args(args);
+        cmd.arg(out);
+        let status = cmd.status().expect("spawn fixture ffmpeg");
+        assert!(status.success(), "fixture failed for {}", out.display());
+    };
+
+    let static_png = clip.path("still.png");
+    let static_jpg = clip.path("still.jpg");
+    let static_webp = clip.path("still.webp");
+    let anim_gif = clip.path("anim.gif");
+    let anim_webp = clip.path("anim.webp");
+    let anim_apng = clip.path("anim.apng");
+    let anim_avif = clip.path("anim.avif");
+
+    make(&["-f", "lavfi", "-i", "testsrc=size=160x120:rate=10:duration=0.1", "-frames:v", "1"], &static_png);
+    make(&["-f", "lavfi", "-i", "testsrc=size=160x120:rate=10:duration=0.1", "-frames:v", "1"], &static_jpg);
+    make(&["-f", "lavfi", "-i", "testsrc=size=160x120:rate=10:duration=0.1", "-frames:v", "1"], &static_webp);
+    make(&["-f", "lavfi", "-i", "testsrc=size=160x120:rate=10:duration=1.2"], &anim_gif);
+    make(&["-f", "lavfi", "-i", "testsrc=size=160x120:rate=10:duration=1.2", "-c:v", "libwebp", "-loop", "0"], &anim_webp);
+    make(&["-f", "lavfi", "-i", "testsrc=size=160x120:rate=10:duration=1.2", "-c:v", "apng", "-plays", "0"], &anim_apng);
+    make(&["-f", "lavfi", "-i", "testsrc=size=160x120:rate=10:duration=1.2", "-c:v", "libsvtav1"], &anim_avif);
+
+    // 1. Static images: probe as "image" (1 frame), extract exactly 1 frame, preview and export GIF + WebP.
+    for (label, path) in [("png", &static_png), ("jpg", &static_jpg), ("webp", &static_webp)] {
+        let info = probe_media(path).unwrap_or_else(|e| panic!("probe {label}: {}", e.message));
+        assert_eq!(info.media_kind, "image", "{label} media_kind");
+        assert_eq!(info.frame_count, Some(1), "{label} frame_count");
+        assert_eq!((info.width, info.height), (160, 120), "{label} dimensions");
+
+        let plan = RenderPlan {
+            input_path: path.to_string_lossy().to_string(),
+            output_path: clip.path(&format!("out-{label}.gif")).to_string_lossy().to_string(),
+            format: Some("gif".to_string()),
+            start_secs: 0.0,
+            end_secs: info.duration_secs,
+            output_width: 160,
+            fps: 12,
+            quality: Some("medium".to_string()),
+            hw_accel: Some("auto".to_string()),
+            ..Default::default()
+        };
+        let extracted = frames::run_extract_frames(
+            &clip.state,
+            plan.clone(),
+            &format!("ex-{label}"),
+            &root,
+            &|_, _| {},
+        )
+        .unwrap_or_else(|e| panic!("extract {label}: {}", e.message));
+        assert_eq!(extracted.frame_count, 1, "{label} extracted frame count");
+
+        let preview = frames::run_frame_preview(&clip.state, plan.clone(), 0, Some(&root))
+            .unwrap_or_else(|e| panic!("preview {label}: {}", e.message));
+        assert!(preview.starts_with("data:image/png;base64,"), "{label} preview png");
+
+        let clip_preview = crate::extract_video_frame(path.to_string_lossy().to_string(), 0.0, Some(320))
+            .unwrap_or_else(|e| panic!("extract_video_frame {label}: {}", e.message));
+        assert!(clip_preview.starts_with("data:image/jpeg;base64,"), "{label} clip preview");
+
+        let out_gif = export(&clip, plan.clone());
+        assert!(out_gif.exists(), "{label} exported gif");
+        let out_webp = export(
+            &clip,
+            RenderPlan {
+                output_path: clip.path(&format!("out-{label}.webp")).to_string_lossy().to_string(),
+                format: Some("webp".to_string()),
+                ..plan
+            },
+        );
+        assert!(out_webp.exists(), "{label} exported webp");
+    }
+
+    // 2. Animated images: probe as "animated-image" (12 frames), extract all 12 frames, preview and export GIF.
+    for (label, path) in [
+        ("gif", &anim_gif),
+        ("webp", &anim_webp),
+        ("apng", &anim_apng),
+        ("avif", &anim_avif),
+    ] {
+        let info = probe_media(path).unwrap_or_else(|e| panic!("probe {label}: {}", e.message));
+        assert_eq!(info.media_kind, "animated-image", "{label} media_kind");
+        assert_eq!(info.frame_count, Some(12), "{label} frame_count");
+        assert!(info.duration_secs >= 1.1 && info.duration_secs <= 1.3, "{label} duration {}", info.duration_secs);
+
+        let plan = RenderPlan {
+            input_path: path.to_string_lossy().to_string(),
+            output_path: clip.path(&format!("out-anim-{label}.gif")).to_string_lossy().to_string(),
+            format: Some("gif".to_string()),
+            start_secs: 0.0,
+            end_secs: info.duration_secs,
+            output_width: 160,
+            fps: 10,
+            quality: Some("medium".to_string()),
+            hw_accel: Some("auto".to_string()),
+            ..Default::default()
+        };
+        let extracted = frames::run_extract_frames(
+            &clip.state,
+            plan.clone(),
+            &format!("ex-anim-{label}"),
+            &root,
+            &|_, _| {},
+        )
+        .unwrap_or_else(|e| panic!("extract anim {label}: {}", e.message));
+        assert_eq!(extracted.frame_count, 12, "{label} extracted frame count");
+
+        let preview = frames::run_frame_preview(&clip.state, plan.clone(), 5, Some(&root))
+            .unwrap_or_else(|e| panic!("preview anim {label}: {}", e.message));
+        assert!(preview.starts_with("data:image/png;base64,"), "{label} preview png");
+
+        let clip_preview = crate::extract_video_frame(path.to_string_lossy().to_string(), 0.5, Some(320))
+            .unwrap_or_else(|e| panic!("extract_video_frame anim {label}: {}", e.message));
+        assert!(clip_preview.starts_with("data:image/jpeg;base64,"), "{label} clip preview");
+
+        let out_gif = export(&clip, plan);
+        assert!(out_gif.exists(), "{label} exported gif");
+    }
+}

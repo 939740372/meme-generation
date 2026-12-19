@@ -82,9 +82,9 @@ export async function loadHistoryPlan(record: ExportRecord): Promise<void> {
         clearLayerFrameSpans();
         media.value = probed;
         inputPath.value = p.inputPath;
-        setupVideoPreview(p.inputPath);
+        setupVideoPreview(p.inputPath, probed.mediaKind);
       } catch {
-        showToast("源视频文件已被移动，已恢复其他参数", "info");
+        showToast("源文件已被移动，已恢复其他参数", "info");
       }
     } else {
       resetFrameEditor();

@@ -454,7 +454,7 @@ export const frameModeAvailability = computed<FrameModeAvailability>(() => {
     return { available: false, reason: "需要桌面端", estimatedFrames };
   }
   if (!media.value || !inputPath.value) {
-    return { available: false, reason: "先导入视频", estimatedFrames };
+    return { available: false, reason: "先导入文件", estimatedFrames };
   }
   if (estimatedFrames > MAX_FRAME_COUNT) {
     return {

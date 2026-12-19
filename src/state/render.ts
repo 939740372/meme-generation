@@ -39,7 +39,7 @@ let renderingPlan: RenderPlan | null = null;
 
 export async function startRender(): Promise<void> {
   if (!canRender.value) {
-    errorMessage.value = "请先选择视频、输出路径，并确认参数完整。";
+    errorMessage.value = "请先选择文件、输出路径，并确认参数完整。";
     return;
   }
 

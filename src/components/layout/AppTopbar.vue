@@ -2,14 +2,15 @@
 // 顶栏：原 App.vue R2（L3004–3116，抽屉按钮组 L3039–3091 已迁至 AssetRail）
 // + 原 R12 底部操作栏的导出入口（L4262–4275：加入队列 / 取消 / 导出）。
 import { computed } from "vue";
-import { Clapperboard, Download, FolderOpen, ListPlus, RotateCcw, Upload, X } from "@lucide/vue";
+import { Clapperboard, Download, FolderOpen, Image, ListPlus, RotateCcw, Upload, X } from "@lucide/vue";
+import appIconUrl from "@/assets/app-icon.png";
 import { UiBadge, UiButton, UiSpinner, UiSplitButton, vTooltip, type UiMenuItem } from "@/components/ui";
 import {
   addToQueue,
   appVersion,
   canRender,
+  chooseFile,
   chooseOutput,
-  chooseVideo,
   exportFormat,
   handleCheckUpdate,
   hasActiveDraftOrMedia,
@@ -17,6 +18,7 @@ import {
   isBusy,
   isCheckingUpdate,
   isDesktop,
+  isDirectFrameMediaKind,
   isUpdateModalOpen,
   media,
   mediaDurationLabel,
@@ -62,28 +64,35 @@ function onExportMenuSelect(key: string): void {
   <header class="app-topbar">
     <div class="app-topbar__left">
       <div class="brand">
-        <span class="brand__mark" aria-hidden="true">M</span>
+        <img class="brand__icon" :src="appIconUrl" alt="" aria-hidden="true" />
         <strong class="brand__name">表情工坊</strong>
       </div>
 
       <span class="app-topbar__divider" aria-hidden="true" />
 
       <div v-if="media" class="media-pill">
-        <Clapperboard class="media-pill__icon" :size="14" :stroke-width="1.75" aria-hidden="true" />
+        <Image
+          v-if="isDirectFrameMediaKind(media.mediaKind)"
+          class="media-pill__icon"
+          :size="14"
+          :stroke-width="1.75"
+          aria-hidden="true"
+        />
+        <Clapperboard v-else class="media-pill__icon" :size="14" :stroke-width="1.75" aria-hidden="true" />
         <span v-tooltip="media.fileName" class="media-pill__name">{{ media.fileName }}</span>
         <span class="media-pill__meta">{{ media.width }}×{{ media.height }} · {{ mediaDurationLabel }} · {{ mediaFpsLabel }}</span>
         <UiButton
-          v-tooltip="'更换其他视频文件'"
+          v-tooltip="'更换其他视频、图片或动图文件'"
           class="media-pill__replace"
           variant="ghost"
           size="sm"
           :disabled="isBusy"
-          @click="chooseVideo"
+          @click="chooseFile"
         >
           更换
         </UiButton>
       </div>
-      <UiButton v-else variant="tonal" :icon="Upload" :disabled="isBusy" @click="chooseVideo">导入视频</UiButton>
+      <UiButton v-else variant="tonal" :icon="Upload" :disabled="isBusy" @click="chooseFile">导入文件</UiButton>
     </div>
 
     <div class="app-topbar__right">
@@ -194,18 +203,14 @@ function onExportMenuSelect(key: string): void {
   gap: var(--space-2);
 }
 
-.brand__mark {
-  display: grid;
-  width: 24px;
-  height: 24px;
-  place-items: center;
-  font-size: var(--fs-md);
-  font-weight: var(--fw-semibold);
-  line-height: 1;
-  color: var(--text-on-accent);
-  background: var(--brand-gradient);
+.brand__icon {
+  display: block;
+  flex-shrink: 0;
+  width: 26px;
+  height: 26px;
   border-radius: var(--radius-sm);
-  box-shadow: var(--highlight-top), var(--shadow-sm);
+  object-fit: contain;
+  user-select: none;
 }
 
 .brand__name {

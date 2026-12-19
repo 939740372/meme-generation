@@ -61,7 +61,25 @@ fn get_app_info() -> AppInfo {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum SourceKind {
+    #[default]
+    Video,
+    AnimatedImage,
+    StillImage,
+}
+
+impl SourceKind {
+    fn as_media_kind(self) -> &'static str {
+        match self {
+            Self::Video => "video",
+            Self::AnimatedImage => "animated-image",
+            Self::StillImage => "image",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct MediaInfo {
     path: String,
@@ -73,6 +91,13 @@ struct MediaInfo {
     fps: f64,
     #[serde(default)]
     has_audio: bool,
+    media_kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frame_count: Option<u32>,
+    #[serde(skip)]
+    source_kind: SourceKind,
+    #[serde(skip)]
+    video_stream_ordinal: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq)]
@@ -206,9 +231,21 @@ struct RenderPlan {
     /// Per-frame edits made in frame mode (see `frame_edits.rs`).
     #[serde(default)]
     frame_edits: Option<FrameEdits>,
+    /// Resolved from `probe_media` before building FFmpeg arguments (not serialized).
+    #[serde(skip)]
+    source_kind: SourceKind,
+    /// Video stream ordinal (`0:v:{n}`) selected by `probe_media` (e.g. `1` for animated AVIF).
+    #[serde(skip)]
+    video_stream_ordinal: Option<usize>,
 }
 
 impl RenderPlan {
+    pub(crate) fn video_input_label(&self) -> String {
+        match self.video_stream_ordinal {
+            Some(ord) if ord > 0 => format!("[0:v:{ord}]"),
+            _ => "[0:v]".to_string(),
+        }
+    }
     fn is_webp(&self) -> bool {
         if let Some(fmt) = &self.format {
             if fmt.eq_ignore_ascii_case("webp") {
@@ -484,9 +521,102 @@ fn parse_ratio(value: &str) -> Option<f64> {
     value.parse::<f64>().ok()
 }
 
-/// Reads a media file's first video stream with ffprobe. `duration_secs` is 0
-/// when the file declares no duration, as animated WebP files written by
-/// FFmpeg do (the `webp_anim` demuxer reports none).
+fn json_u32(value: Option<&Value>) -> Option<u32> {
+    value
+        .and_then(Value::as_u64)
+        .or_else(|| value.and_then(Value::as_str).and_then(|text| text.parse().ok()))
+        .and_then(|v| u32::try_from(v).ok())
+}
+
+fn is_image_or_animated_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "bmp" | "webp" | "gif" | "apng" | "avif" | "tif" | "tiff"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn is_image_or_animated_format(format_name: &str) -> bool {
+    format_name.split(',').any(|token| {
+        let t = token.trim().to_ascii_lowercase();
+        matches!(t.as_str(), "gif" | "webp_anim" | "apng" | "image2") || t.ends_with("_pipe")
+    })
+}
+
+fn probe_video_packets(ffprobe_bin: &Path, path: &str, video_ordinal: usize) -> Option<(u32, f64)> {
+    let stream_spec = format!("v:{video_ordinal}");
+    let output = new_hidden_command(ffprobe_bin)
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            &stream_spec,
+            "-show_entries",
+            "packet=pts_time,duration_time",
+            "-of",
+            "csv=p=0",
+            path,
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut count: u32 = 0;
+    let mut max_end = 0.0_f64;
+    let mut sum_dur = 0.0_f64;
+    for raw in stdout.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        count = count.saturating_add(1);
+        let mut parts = line.split(',');
+        let pts = parts
+            .next()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        let dur = parts
+            .next()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0);
+        if let Some(d) = dur {
+            sum_dur += d;
+        }
+        if let Some(p) = pts {
+            let end = p + dur.unwrap_or(0.0);
+            if end > max_end {
+                max_end = end;
+            }
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    let duration = if max_end > 0.0 { max_end } else { sum_dur };
+    Some((count, duration))
+}
+
+/// Hydrates source dimensions, kind and video stream ordinal on a `RenderPlan`
+/// from `probe_media`. Shared by export, frame extraction and frame preview.
+pub(crate) fn fill_media_metadata(plan: &mut RenderPlan, media: &MediaInfo) {
+    if plan.source_width.is_none() {
+        plan.source_width = Some(media.width);
+    }
+    if plan.source_height.is_none() {
+        plan.source_height = Some(media.height);
+    }
+    plan.source_kind = media.source_kind;
+    plan.video_stream_ordinal = media.video_stream_ordinal;
+}
+
+/// Reads a media file's primary video stream with ffprobe, supporting videos,
+/// still images and animated images (GIF, WebP, APNG, AVIF).
 fn probe_video(path: &Path) -> CommandResult<MediaInfo> {
     validate_input_file(path)?;
     let path_string = path_to_string(path)?;
@@ -496,7 +626,7 @@ fn probe_video(path: &Path) -> CommandResult<MediaInfo> {
             "-v",
             "error",
             "-show_entries",
-            "stream=codec_type,width,height,avg_frame_rate,duration:format=format_name,duration",
+            "stream=index,codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,duration,nb_frames:format=format_name,duration",
             "-of",
             "json",
             &path_string,
@@ -525,12 +655,36 @@ fn probe_video(path: &Path) -> CommandResult<MediaInfo> {
     let streams = document
         .get("streams")
         .and_then(Value::as_array)
-        .ok_or_else(|| app_error("NO_VIDEO_STREAM", "输入文件没有可用的视频流。"))?;
+        .ok_or_else(|| app_error("NO_VIDEO_STREAM", "输入文件没有可用的画面流。"))?;
 
-    let stream = streams
+    let video_streams: Vec<(usize, &Value)> = streams
         .iter()
-        .find(|s| s.get("codec_type").and_then(Value::as_str) == Some("video"))
-        .ok_or_else(|| app_error("NO_VIDEO_STREAM", "输入文件没有可用的视频流。"))?;
+        .filter(|s| s.get("codec_type").and_then(Value::as_str) == Some("video"))
+        .enumerate()
+        .collect();
+    if video_streams.is_empty() {
+        return Err(app_error("NO_VIDEO_STREAM", "输入文件没有可用的画面流。"));
+    }
+
+    // Animated AVIF stores a 1-frame still cover in stream 0 and the animation
+    // track in stream 1; prefer the animated stream when stream 0 is a single still.
+    let (picked_ord, stream) = {
+        let first = video_streams[0];
+        let first_frames = json_u32(first.1.get("nb_frames"));
+        let first_dur = json_number(first.1.get("duration")).filter(|v| v.is_finite() && *v > 0.0);
+        if video_streams.len() > 1 && (first_frames.unwrap_or(1) <= 1 || first_dur.is_none()) {
+            video_streams
+                .iter()
+                .copied()
+                .find(|(_, s)| {
+                    json_u32(s.get("nb_frames")).unwrap_or(0) > 1
+                        || json_number(s.get("duration")).is_some_and(|v| v.is_finite() && v > 0.0)
+                })
+                .unwrap_or(first)
+        } else {
+            first
+        }
+    };
 
     let has_audio = streams
         .iter()
@@ -540,19 +694,26 @@ fn probe_video(path: &Path) -> CommandResult<MediaInfo> {
         .get("width")
         .and_then(Value::as_u64)
         .and_then(|value| u32::try_from(value).ok())
-        .ok_or_else(|| app_error("MEDIA_PROBE_INVALID", "无法读取视频宽度。"))?;
+        .ok_or_else(|| app_error("MEDIA_PROBE_INVALID", "无法读取画面宽度。"))?;
     let height = stream
         .get("height")
         .and_then(Value::as_u64)
         .and_then(|value| u32::try_from(value).ok())
-        .ok_or_else(|| app_error("MEDIA_PROBE_INVALID", "无法读取视频高度。"))?;
-    let fps = stream
+        .ok_or_else(|| app_error("MEDIA_PROBE_INVALID", "无法读取画面高度。"))?;
+    let mut fps = stream
         .get("avg_frame_rate")
         .and_then(Value::as_str)
         .and_then(parse_ratio)
         .filter(|value| value.is_finite() && *value > 0.0)
+        .or_else(|| {
+            stream
+                .get("r_frame_rate")
+                .and_then(Value::as_str)
+                .and_then(parse_ratio)
+                .filter(|value| value.is_finite() && *value > 0.0)
+        })
         .unwrap_or(0.0);
-    let duration_secs = json_number(stream.get("duration"))
+    let mut duration_secs = json_number(stream.get("duration"))
         .or_else(|| {
             document
                 .get("format")
@@ -569,8 +730,46 @@ fn probe_video(path: &Path) -> CommandResult<MediaInfo> {
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
-        .unwrap_or("video")
+        .unwrap_or("media")
         .to_string();
+
+    let is_image_candidate = is_image_or_animated_extension(path) || is_image_or_animated_format(&format);
+    let mut frame_count = json_u32(stream.get("nb_frames")).filter(|&n| n > 0);
+    let mut source_kind = SourceKind::Video;
+
+    if is_image_candidate {
+        let mut packet_duration = 0.0_f64;
+        if frame_count.is_none() || duration_secs <= 0.0 {
+            if let Some((pkt_count, pkt_dur)) = probe_video_packets(&ffprobe_bin, &path_string, picked_ord) {
+                if frame_count.is_none() {
+                    frame_count = Some(pkt_count);
+                }
+                packet_duration = pkt_dur;
+            }
+        }
+        let frames = frame_count.unwrap_or(1);
+        if frames <= 1 {
+            source_kind = SourceKind::StillImage;
+            frame_count = Some(1);
+            duration_secs = 1.0;
+            fps = 0.0;
+        } else {
+            source_kind = SourceKind::AnimatedImage;
+            frame_count = Some(frames);
+            if duration_secs <= 0.0 {
+                if packet_duration > 0.0 {
+                    duration_secs = packet_duration;
+                } else if fps > 0.0 {
+                    duration_secs = f64::from(frames) / fps;
+                } else {
+                    duration_secs = (f64::from(frames) / 10.0).max(0.1);
+                }
+            }
+            if fps <= 0.0 && duration_secs > 0.0 {
+                fps = f64::from(frames) / duration_secs;
+            }
+        }
+    }
 
     Ok(MediaInfo {
         path: path_string,
@@ -581,17 +780,20 @@ fn probe_video(path: &Path) -> CommandResult<MediaInfo> {
         height,
         fps,
         has_audio,
+        media_kind: source_kind.as_media_kind().to_string(),
+        frame_count,
+        source_kind,
+        video_stream_ordinal: (picked_ord > 0).then_some(picked_ord),
     })
 }
 
-/// `probe_video` of a source video, which must declare its duration (time
-/// ranges are checked against it).
+/// `probe_video` of a source media file (video, animated image or still image).
 fn probe_media(path: &Path) -> CommandResult<MediaInfo> {
     let media = probe_video(path)?;
     if media.duration_secs > 0.0 {
         Ok(media)
     } else {
-        Err(app_error("MEDIA_PROBE_INVALID", "无法读取视频时长。"))
+        Err(app_error("MEDIA_PROBE_INVALID", "无法读取文件时长。"))
     }
 }
 
@@ -1110,17 +1312,40 @@ fn scale_image_overlay(image: &ImageOverlay, crop_x: u32, crop_y: u32, scale_fac
 }
 
 /// Shared prefix of every graph fed from the plan's video stream:
-/// `crop?,scale,[setpts=0.5*PTS,]fps=F[,colour preset][,setpts=2.0*PTS]`.
+/// - Video: `crop?,scale,[setpts=0.5*PTS,]fps=F[,colour preset][,setpts=2.0*PTS]`
+/// - Animated image: `trim=start=S:end=E,setpts=PTS-STARTPTS,` followed by the same chain
+/// - Still image: `trim=end_frame=1,crop?,scale,settb=1/F,setpts=0[,colour preset]`
 /// Frame extraction uses the same chain, so extracted file `n` is the frame
 /// every timeline filter after it sees as `n`.
 fn base_chain(plan: &RenderPlan) -> String {
     let mut chain = String::new();
+    match plan.source_kind {
+        SourceKind::StillImage => {
+            chain.push_str("trim=end_frame=1,");
+        }
+        SourceKind::AnimatedImage => {
+            chain.push_str(&format!(
+                "trim=start={}:end={},setpts=PTS-STARTPTS,",
+                format_secs(plan.start_secs),
+                format_secs(plan.end_secs),
+            ));
+        }
+        SourceKind::Video => {}
+    }
     if let Some(crop) = &plan.crop {
         chain.push_str(&format!("crop={}:{}:{}:{},", crop.width, crop.height, crop.x, crop.y));
     }
     let scale_h = if plan.is_mp4() || plan.is_avif() { -2 } else { -1 };
     chain.push_str(&format!("scale={}:{}:flags=lanczos", plan.output_width, scale_h));
     let preset = video_preset(plan.video_filter.as_deref());
+    if plan.source_kind == SourceKind::StillImage {
+        chain.push_str(&format!(",settb=1/{},setpts=0", plan.fps));
+        if let VideoPreset::Color(filter) = preset {
+            chain.push(',');
+            chain.push_str(filter);
+        }
+        return chain;
+    }
     if preset == VideoPreset::Fast2x {
         chain.push_str(",setpts=0.5*PTS");
     }
@@ -1471,7 +1696,7 @@ fn build_filter_graph_for(plan: &RenderPlan, fontfile: Option<&str>, target: Gra
             ));
         }
 
-        let mut graph = format!("[0:v]{}", source);
+        let mut graph = format!("{}{}", plan.video_input_label(), source);
         if let Some(image) = &scaled_image_overlay {
             graph.push_str(&format!(
                 "[base];[1:v]scale={}:{}:flags=lanczos[sticker];[base][sticker]overlay={}:{}:eof_action=pass",
@@ -1496,7 +1721,7 @@ fn build_filter_graph_for(plan: &RenderPlan, fontfile: Option<&str>, target: Gra
         graph
     } else {
         // Advanced text pipeline (rotation, shear, arc curvature)
-        let mut graph_parts: Vec<String> = vec![format!("[0:v]{}[v0]", source)];
+        let mut graph_parts: Vec<String> = vec![format!("{}{}[v0]", plan.video_input_label(), source)];
         let mut current_stream = "[v0]".to_string();
         let base_duration = (plan.end_secs - plan.start_secs).max(0.1);
         let clip_duration = if plan
@@ -1714,22 +1939,31 @@ fn hw_accel_enabled(plan: &RenderPlan, hw_info: &HardwareAccelerationInfo) -> bo
     plan.hw_accel.as_deref() != Some("disabled") && hw_info.supported
 }
 
-/// Input arguments for the source video, shared by export, frame extraction and
-/// frame preview so all three decode the same frames: `[-hwaccel auto] -ss S -t D -i input`.
+/// Input arguments for the source media, shared by export, frame extraction and
+/// frame preview so all three decode the same frames:
+/// - Video: `[-hwaccel auto] -ss S -t D -i input`
+/// - Animated / still images: `-i input` (time range is trimmed inside the graph)
 fn input_args(plan: &RenderPlan, hw_info: &HardwareAccelerationInfo) -> Vec<String> {
-    let mut args = Vec::new();
-    if hw_accel_enabled(plan, hw_info) {
-        args.extend(["-hwaccel".to_string(), "auto".to_string()]);
+    match plan.source_kind {
+        SourceKind::Video => {
+            let mut args = Vec::new();
+            if hw_accel_enabled(plan, hw_info) {
+                args.extend(["-hwaccel".to_string(), "auto".to_string()]);
+            }
+            args.extend([
+                "-ss".to_string(),
+                format_secs(plan.start_secs),
+                "-t".to_string(),
+                format_secs(plan.end_secs - plan.start_secs),
+                "-i".to_string(),
+                plan.input_path.clone(),
+            ]);
+            args
+        }
+        SourceKind::AnimatedImage | SourceKind::StillImage => {
+            vec!["-i".to_string(), plan.input_path.clone()]
+        }
     }
-    args.extend([
-        "-ss".to_string(),
-        format_secs(plan.start_secs),
-        "-t".to_string(),
-        format_secs(plan.end_secs - plan.start_secs),
-        "-i".to_string(),
-        plan.input_path.clone(),
-    ]);
-    args
 }
 
 /// Input `[1:v]` of the graph: the looped sticker PNG, when there is one.
@@ -2312,12 +2546,7 @@ fn start_render(
     root: Option<&Path>,
 ) -> CommandResult<(String, JoinHandle<()>)> {
     let media = probe_media(Path::new(&plan.input_path))?;
-    if plan.source_width.is_none() {
-        plan.source_width = Some(media.width);
-    }
-    if plan.source_height.is_none() {
-        plan.source_height = Some(media.height);
-    }
+    fill_media_metadata(&mut plan, &media);
     plan.output_path = resolve_unique_output_path(Path::new(&plan.output_path))
         .to_string_lossy()
         .to_string();
@@ -2701,24 +2930,56 @@ fn extract_video_frame(
     let scale_filter = format!("scale='min({},iw)':-2", limit_w);
     let time_str = format_secs(time_secs);
 
+    let probed = probe_video(p).ok();
+    let source_kind = probed.as_ref().map(|m| m.source_kind).unwrap_or(SourceKind::Video);
+    let stream_map = probed
+        .as_ref()
+        .and_then(|m| m.video_stream_ordinal)
+        .filter(|&ord| ord > 0)
+        .map(|ord| format!("0:v:{ord}"));
+
+    let mut args: Vec<String> = Vec::new();
+    match source_kind {
+        SourceKind::Video => {
+            args.extend(["-ss".to_string(), time_str, "-i".to_string(), path.clone()]);
+            args.extend(["-vf".to_string(), scale_filter]);
+        }
+        SourceKind::AnimatedImage => {
+            args.extend(["-i".to_string(), path.clone()]);
+            if let Some(map) = stream_map {
+                args.extend(["-map".to_string(), map]);
+            }
+            let vf = if time_secs > 0.0 {
+                format!("trim=start={},setpts=PTS-STARTPTS,{}", time_str, scale_filter)
+            } else {
+                scale_filter
+            };
+            args.extend(["-vf".to_string(), vf]);
+        }
+        SourceKind::StillImage => {
+            args.extend(["-i".to_string(), path.clone()]);
+            if let Some(map) = stream_map {
+                args.extend(["-map".to_string(), map]);
+            }
+            args.extend(["-vf".to_string(), scale_filter]);
+        }
+    }
+    args.extend([
+        "-frames:v".to_string(),
+        "1".to_string(),
+        "-pix_fmt".to_string(),
+        "yuvj420p".to_string(),
+        "-f".to_string(),
+        "image2pipe".to_string(),
+        "-vcodec".to_string(),
+        "mjpeg".to_string(),
+        "-q:v".to_string(),
+        "3".to_string(),
+        "-".to_string(),
+    ]);
+
     let output = new_hidden_command(&ffmpeg_bin)
-        .args([
-            "-ss",
-            &time_str,
-            "-i",
-            &path,
-            "-frames:v",
-            "1",
-            "-vf",
-            &scale_filter,
-            "-f",
-            "image2pipe",
-            "-vcodec",
-            "mjpeg",
-            "-q:v",
-            "3",
-            "-",
-        ])
+        .args(&args)
         .output()
         .map_err(|e| app_error("FFMPEG_SPAWN_ERROR", format!("启动 FFmpeg 抽帧失败: {}", e)))?;
 
@@ -3088,6 +3349,7 @@ mod tests {
             height: 720,
             fps: 30.0,
             has_audio: false,
+            ..Default::default()
         };
 
         let temp_dir = env::temp_dir();
@@ -4052,6 +4314,7 @@ mod tests {
             height: 720,
             fps: 30.0,
             has_audio: false,
+            ..Default::default()
         };
         let layer = TextOverlay {
             text: "层".to_string(),
@@ -4565,6 +4828,7 @@ mod tests {
             height: 360,
             fps: 30.0,
             has_audio: false,
+            ..Default::default()
         };
         let plan = RenderPlan {
             input_path: input.to_string_lossy().to_string(),
@@ -4707,6 +4971,7 @@ mod tests {
             height: 360,
             fps: 30.0,
             has_audio: false,
+            ..Default::default()
         };
         let plan = RenderPlan {
             input_path: input.to_string_lossy().to_string(),
