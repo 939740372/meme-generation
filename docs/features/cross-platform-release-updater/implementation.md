@@ -36,7 +36,7 @@
 - **已知限制**：
   - GitHub Actions 首次运行需推送到远程仓库后在 GitHub 页面点击 `Run workflow` 或推送 `v*` 标签触发。
 
-## 4. 安装包命名与签名修复（2026-12-22，`fix/release-installer-naming-signing`，verifying）
+## 4. 安装包命名与签名修复（2026-12-22，`fix/release-installer-naming-signing`，merged）
 
 ### 4.1 变更
 - `scripts/build-dmg.mjs`：DMG 改名为 `MemeStudio_<version>_aarch64.dmg`；未配置证书时补完整 ad-hoc 签名。

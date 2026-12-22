@@ -12,7 +12,7 @@
 - [x] 在 `src/lib/desktop.ts`、`src/App.vue` 与 `src/styles.css` 中实现 GitHub Releases 远程更新检查与一键下载弹窗
 - [x] 执行 `pnpm build`、`cargo check`、`cargo test` 自测并更新 `TODO.md`，合并推送至 `origin/main`
 
-## 2026-12-22 安装包命名与签名修复（`fix/release-installer-naming-signing`，verifying）
+## 2026-12-22 安装包命名与签名修复（`fix/release-installer-naming-signing`，merged）
 
 - [x] 安装包改用英文文件名，macOS 与 Windows 一致
 - [x] macOS 打包时补完整 ad-hoc 签名，验收脚本增加签名校验
