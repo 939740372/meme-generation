@@ -101,7 +101,16 @@ try {
   process.exit(1);
 }
 
-// 6. 检查 DMG 镜像
+// 6. 校验签名完整性（签名残缺会让下载后的 App 被 macOS 判为“已损坏”）
+try {
+  execFileSync("codesign", ["--verify", "--deep", "--strict", MACOS_APP_DIR], { stdio: "pipe" });
+  console.log("✓ App Bundle 签名完整");
+} catch (err) {
+  console.error("❌ App Bundle 签名校验失败:", String(err.stderr || err.message).trim());
+  process.exit(1);
+}
+
+// 7. 检查 DMG 镜像
 if (!fs.existsSync(DMG_DIR)) {
   console.error("❌ DMG 输出目录不存在！");
   process.exit(1);

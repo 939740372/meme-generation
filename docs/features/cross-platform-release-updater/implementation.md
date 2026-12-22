@@ -35,3 +35,29 @@
      - **实际结果**：通过（`41 passed; 0 failed`）。
 - **已知限制**：
   - GitHub Actions 首次运行需推送到远程仓库后在 GitHub 页面点击 `Run workflow` 或推送 `v*` 标签触发。
+
+## 4. 安装包命名与签名修复（2026-12-22，`fix/release-installer-naming-signing`，verifying）
+
+### 4.1 变更
+- `scripts/build-dmg.mjs`：DMG 改名为 `MemeStudio_<version>_aarch64.dmg`；未配置证书时补完整 ad-hoc 签名。
+- `scripts/verify-bundle.mjs`：新增 `codesign --verify --deep --strict` 校验。
+- `.github/workflows/build-release.yml`：Windows 安装包上传前改为英文名；Release 说明增加首次打开步骤。
+
+### 4.2 迁移与回滚
+- 应用名、安装目录和应用标识不变，用户无需迁移。回滚时还原以上三个文件即可。
+
+### 4.3 自测记录（macOS，Apple Silicon）
+
+| 检查 | 结果 |
+| --- | --- |
+| 线上 v0.2.4 DMG | 能启动；签名校验失败：`code has no resources but signature indicates they must be present` |
+| `pnpm build`、`cargo check --locked` | 通过 |
+| `pnpm test:unit` | 95 项全部通过 |
+| `pnpm build:dmg` | 通过，生成 `MemeStudio_0.2.4_aarch64.dmg`（64.08 MB） |
+| 从新 DMG 复制出 App | 签名校验通过；启动 5 秒后仍在运行；内置 ffmpeg 能导出 GIF |
+| Windows 重命名步骤 | 在 macOS 上用同名空文件执行工作流中的脚本，结果正确 |
+
+### 4.4 未覆盖
+- 没有在浏览器下载后双击打开，未实际确认系统拦截弹窗的样式。
+- 没有在 Windows 上安装运行；Windows 重命名步骤未在 GitHub Actions 上执行。
+- ad-hoc 签名不能消除首次打开的拦截，需要 Developer ID 签名加公证；SmartScreen 需要 Windows 代码签名证书。
