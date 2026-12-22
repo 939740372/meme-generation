@@ -18,6 +18,12 @@
    - 应用启动后静默检查 GitHub Releases 最新版本，若有新版本则在顶栏显示醒目的新版本提示徽章。
    - 用户也可随时点击顶栏版本胶囊手动检查更新，弹出更新详情弹窗（展示当前版本、最新版本、发布说明及一键下载对应系统的安装包按钮）。
 
+4. **安装包命名与签名完整性（2026-12-22 修复，分支 `fix/release-installer-naming-signing`，状态 merged）**：
+   - GitHub Release 会去掉附件名里的中文，安装包文件名改用英文：`MemeStudio_<version>_aarch64.dmg`、`MemeStudio_<version>_x64-setup.exe`。应用名仍为“表情工坊”。
+   - macOS App Bundle 必须通过 `codesign --verify --deep --strict`，不通过则打包失败。
+   - Release 说明包含首次打开被系统拦截时的处理步骤。
+   - 不含开发者证书签名、公证和 Windows 代码签名，这些需要付费证书。
+
 ## 2. 验收标准
 
 - [ ] `src-tauri/src/lib.rs` 中所有 `Command::new` 均通过统一的无窗口构造函数创建，并包含语义化版本比对单测与 Windows 字体路径转义单测。
